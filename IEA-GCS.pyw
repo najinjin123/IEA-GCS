@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""IEA GCS 0.7.0 · Windows / Python 3.13 · SITL controls and USB FC monitoring."""
+"""IEA GCS 0.7.1 · Windows / Python 3.13 · GPS map, SITL controls and USB FC monitoring."""
 import os
 import sys
 import subprocess
@@ -183,6 +183,14 @@ def iea_files(*, baseline=False):
 
 from math import radians, sin, cos, exp
 from pymavlink.dialects.v20 import ardupilotmega as mav
+
+
+INHA_LAT, INHA_LON = 37.44941, 126.65343
+
+
+def demo_coordinates(east, north):
+    """Short-range offset from the campus reference, for simulated inputs only."""
+    return INHA_LAT + north / 111320, INHA_LON + east / (111320 * cos(radians(INHA_LAT)))
 
 
 def clamp(v, lo, hi):
@@ -426,17 +434,26 @@ class SampleTelemetry:
         tx, send = self.sender.tx, self.sender.send
         ms = int(now*1000) & 0xffffffff
         frames = bytearray()
+        # A moving TEST signal, kept disarmed. Match the NED, GPS and attitude frames.
+        a = now * .15
+        east, north = 18 * (1 - math.cos(a)), 18 * math.sin(a)
+        ve, vn = 2.7 * math.sin(a), 2.7 * math.cos(a)
+        lat, lon = (round(v * 1e7) for v in demo_coordinates(east, north))
+        hdg = round(math.degrees(a) * 100) % 36000
         if now >= self.next_status:
             self.next_status = now + 1.
             frames += send(tx.heartbeat_encode(mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_ARDUPILOTMEGA,
                                                mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0, mav.MAV_STATE_STANDBY))
             frames += send(tx.sys_status_encode(0, 0, 0, 0, 15840, 31, 76, 0, 0, 0, 0, 0, 0))
-            frames += send(tx.gps_raw_int_encode(ms*1000, 1, 0, 0, 0, 65535, 65535, 65535, 65535, 0))
+            frames += send(tx.gps_raw_int_encode(ms*1000, 3, lat, lon, 20000, 100, 150, 270, hdg, 14))
             frames += send(tx.servo_output_raw_encode(ms*1000 & 0xffffffff, 0, 1000, 1000, 1000, 1000, 0, 0, 0, 0))
         if now >= self.next_att:
             self.next_att = now + .05
-            frames += send(tx.attitude_encode(ms, .2*math.sin(now), .13*math.sin(.7*now), .3, 0, 0, 0))
-            frames += send(tx.local_position_ned_encode(ms, 0, 0, 0, 0, 0, 0))
+            yaw = (a + math.pi) % (2*math.pi) - math.pi
+            frames += send(tx.attitude_encode(ms, .2*math.sin(now), .13*math.sin(.7*now), yaw, 0, 0, .15))
+            frames += send(tx.local_position_ned_encode(ms, north, east, 0, vn, ve, 0))
+            frames += send(tx.global_position_int_encode(ms, lat, lon, 20000, 0,
+                                                        round(vn*100), round(ve*100), 0, hdg))
         return bytes(frames)
 
 
@@ -449,9 +466,6 @@ import math
 import socket
 import select
 
-
-# WGS84 campus reference, for matching a fresh SITL position only.
-INHA_LAT, INHA_LON = 37.44941, 126.65343
 
 FIELDS = (
     "roll",
@@ -544,6 +558,9 @@ class Station:
         self.updated = {}
         self.history = deque(maxlen=18000)
         self.track = deque(maxlen=5000)
+        self.gps_track = deque(maxlen=2400)
+        self.gps_start = None
+        self.last_position_time = None
         self.inputs = (0, 0, 0, 0)
         self.last_axes = (0, 0, 500, 0)
         self.alt_ref = "NED"
@@ -580,6 +597,7 @@ class Station:
         was_active = self.usb.active
         self.usb.error = error
         self.usb.close()
+        self._gps_gap()
         self.source = self.beat = self.last_msg = None
         self.ardu_quad = False
         self.state.clear()
@@ -699,6 +717,7 @@ class Station:
                 raise ConnectionError
         except OSError:
             self._close_tcp()
+            self._gps_gap()
             self.retry_at = self.t + 1.5
             self.reason = "SITL 실행 확인 중  ·  자동 재연결"
             self.state.clear()
@@ -746,18 +765,59 @@ class Station:
             self.updated[k] = self.t
             self.state[k] = v if v is not None and math.isfinite(v) and abs(v) < 1e7 else None
 
+    def map_position(self):
+        """Fused MAVLink position. Never put a missing physical fix at the demo origin."""
+        if self.fc:
+            east, north = self.get("east"), self.get("north")
+            return None if None in (east, north) else demo_coordinates(east, north)
+        if self.usb or "fix" in self.updated:
+            fix = self.get("fix")
+            if fix is None or not 2 <= fix <= 8:
+                return None
+        lat, lon = self.get("latitude"), self.get("longitude")
+        if None in (lat, lon):
+            return None
+        return lat, lon
+
+    def _gps_gap(self):
+        if self.gps_track and self.gps_track[-1] is not None:
+            self.gps_track.append(None)
+
+    def _log_position(self):
+        pos = self.map_position()
+        if pos is None:
+            self._gps_gap()
+            return
+        if self.last_position_time is not None and self.t - self.last_position_time > 1.5:
+            self._gps_gap()
+        self.last_position_time = self.t
+        if self.gps_start is None:
+            self.gps_start = pos
+        prev = self.gps_track[-1] if self.gps_track else None
+        if prev is not None:
+            dy = pos[0] - prev[0]
+            dx = (pos[1] - prev[1]) * math.cos(math.radians(pos[0]))
+            if math.hypot(dx, dy) * 111320 < .15:
+                return
+        self.gps_track.append(pos)
+
     def site_readout(self):
         """Never substitute the requested origin for the current MAVLink fix."""
-        lat, lon = self.get("latitude"), self.get("longitude")
+        pos = self.map_position()
         if self.usb:
             fix = self.get("fix")
-            if fix is None or fix < 2:
+            if fix is None or not 2 <= fix <= 8:
                 return "GPS 미수신" if fix is None else "위치 미확정", "", None
-            if lat is None or lon is None:
+            if pos is None:
                 return "좌표 대기", "", None
-            return "FC 추정 위치", f"{lat:.6f}°, {lon:.6f}°", None
-        if self.transport != "TCP" or lat is None or lon is None:
+            label = "모의 GPS" if self.usb.sample else "FC 추정 위치"
+            return label, f"{pos[0]:.6f}°, {pos[1]:.6f}°", None
+        if pos is None:
             return "GPS 수신 대기", "", None
+        lat, lon = pos
+        if self.transport in ("DEMO", "UDP"):
+            label = "가상 GPS" if self.fc else "FC 추정 위치"
+            return label, f"{lat:.6f}°, {lon:.6f}°", None
         east = (lon - INHA_LON) * 111320 * math.cos(math.radians(INHA_LAT))
         north = (lat - INHA_LAT) * 111320
         near = math.hypot(east, north) <= 450
@@ -815,15 +875,20 @@ class Station:
                 )
             elif kind == "GPS_RAW_INT":
                 self.publish(fix=m.fix_type, satellites=None if m.satellites_visible == 255 else m.satellites_visible)
+                if not 2 <= m.fix_type <= 8:
+                    self._gps_gap()
+                    self.publish(latitude=None, longitude=None)
             elif kind == "LOCAL_POSITION_NED":
                 self.alt_ref = "NED"
                 self.publish(east=m.y, north=m.x, alt=-m.z, speed=math.hypot(m.vx, m.vy), vz=-m.vz)
                 self.updated["ned"] = self.t
             elif kind == "GLOBAL_POSITION_INT":
+                self.publish(gps_heading=m.hdg / 100 if 0 <= m.hdg < 36000 else None)
                 if (abs(m.lat)<=900000000 and abs(m.lon)<=1800000000
                         and (m.lat or m.lon)):
                     self.publish(latitude=m.lat*1e-7, longitude=m.lon*1e-7)
                 else:
+                    self._gps_gap()
                     self.publish(latitude=None, longitude=None)
                 if self.t - self.updated.get("ned", -100) > 1.5:
                     self.alt_ref = "HOME"
@@ -850,6 +915,7 @@ class Station:
 
     def toggle_drop(self):
         if self.fc and not self.paused:
+            self._gps_gap()
             self.drop = not self.drop
             self.inputs = (0, 0, 0, 0)
 
@@ -886,6 +952,7 @@ class Station:
                 self.ingest(data)
         if self.t >= self.next_log:
             self.next_log = self.t + 0.099
+            self._log_position()
             s = {k: self.get(k) for k in FIELDS}
             self.history.append(dict(t=self.t, link=self.link, **s))
             if s["east"] is not None and s["north"] is not None:
@@ -1317,6 +1384,319 @@ class Draw:
             shape(ring(X, Y, 23, 4, 6), 23, "#304357")
             self.circle(*pt(X, Y, 24), 1.5, FG)
         p.restore()
+
+
+# ==== gps_map.py ====
+"""North-up flight map. The network layer only sees visible XYZ tile indices."""
+import math
+import time
+from functools import lru_cache
+from collections import OrderedDict
+from PySide6.QtCore import QStandardPaths, QUrl
+from PySide6.QtGui import QDesktopServices, QImage
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkDiskCache, QNetworkRequest, QNetworkReply
+
+MAX_MAP_LAT = math.degrees(math.atan(math.sinh(math.pi)))
+MAX_TILE_ZOOM = 19
+MAX_DISPLAY_ZOOM = MAX_TILE_ZOOM + 2
+TILE_HOST = "https://tile.openstreetmap.org"
+OSM_CREDIT = "https://www.openstreetmap.org/copyright"
+
+
+@lru_cache(maxsize=5000)
+def mercator(lat, lon):
+    """Unit world coordinates, origin at the north-west corner of Web Mercator."""
+    lat = max(-MAX_MAP_LAT, min(MAX_MAP_LAT, lat))
+    return (lon + 180) / 360, (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2
+
+
+def pixel_offset(point, center, world):
+    u, v = mercator(*point)
+    return ((u - center[0] + .5) % 1 - .5) * world, (v - center[1]) * world
+
+
+def visible_tiles(center, zoom, width, height):
+    """Draw only intersecting tiles, wrapping across the international date line."""
+    n = 1 << zoom
+    x, y = (coord * n * 256 for coord in center)
+    tiles = []
+    for i in range(math.floor((x-width/2)/256), math.ceil((x+width/2)/256)):
+        for j in range(max(0, math.floor((y-height/2)/256)), min(n, math.ceil((y+height/2)/256))):
+            tiles.append(((zoom, i % n, j), i*256-x, j*256-y))
+    return sorted(tiles, key=lambda t: (t[1]+128)**2 + (t[2]+128)**2)
+
+
+def map_scale(latitude, zoom):
+    """Return a 1/2/5 scale distance in metres and its length in logical pixels."""
+    mpp = 2 * math.pi * 6378137 * math.cos(math.radians(latitude)) / (256 << zoom)
+    unit = 10 ** math.floor(math.log10(86 * mpp))
+    metres = max(i * unit for i in (1, 2, 5) if i * unit <= 86 * mpp)
+    return metres, metres / mpp
+
+
+class MapTiles:
+    """Small in-memory layer over Qt's HTTP cache. No worker ever touches the FC."""
+    def __init__(self, parent):
+        self.parent = parent
+        self.manager = None
+        self.images = OrderedDict()
+        self.pending = {}
+        self.retry_at = 0
+
+    def cancel(self):
+        replies = list(self.pending.values())
+        self.pending.clear()
+        for reply in replies:
+            reply.abort()
+
+    def _network(self):
+        if self.manager is None:
+            manager = QNetworkAccessManager(self.parent)
+            cache = QNetworkDiskCache(manager)
+            path = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
+            cache.setCacheDirectory(path + "/iea-osm")
+            cache.setMaximumCacheSize(64 * 1024 * 1024)
+            manager.setCache(cache)
+            self.manager = manager
+        return self.manager
+
+    def image(self, key, fetch):
+        if key in self.images:
+            self.images.move_to_end(key)
+            return self.images[key]
+        if not fetch or key in self.pending or len(self.pending) >= 3 or time.monotonic() < self.retry_at:
+            return None
+        z, x, y = key
+        req = QNetworkRequest(QUrl(f"{TILE_HOST}/{z}/{x}/{y}.png"))
+        req.setRawHeader(b"User-Agent", b"IEA-GCS/0.7.1 (Windows; IEA Quad X ground station)")
+        req.setAttribute(QNetworkRequest.Attribute.CacheLoadControlAttribute,
+                         QNetworkRequest.CacheLoadControl.PreferCache)
+        req.setTransferTimeout(7500)
+        reply = self._network().get(req)
+        self.pending[key] = reply
+        reply.finished.connect(lambda: self._finish(key, reply))
+        return None
+
+    def _finish(self, key, reply):
+        reply.deleteLater()
+        if self.pending.get(key) is not reply:
+            return
+        del self.pending[key]
+        if reply.error() == QNetworkReply.NetworkError.NoError and reply.bytesAvailable() <= 1024*1024:
+            data = bytes(reply.readAll())
+            # Check dimensions before decoding a network image.
+            if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:24] == b"IHDR\x00\x00\x01\x00\x00\x00\x01\x00":
+                image = QImage.fromData(data)
+                if not image.isNull():
+                    self.images[key] = image
+                    if len(self.images) > 64:
+                        self.images.popitem(last=False)
+                    return
+        status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+        self.retry_at = max(self.retry_at, time.monotonic() + (300 if status in (403, 429) else 20))
+
+
+class GpsMap:
+    def __init__(self, parent, auto_sim=False):
+        self.tiles = MapTiles(parent)
+        self.auto_sim = auto_sim
+        self.expanded = False
+        self.track = None
+        self.sync(parent.s)
+
+    @property
+    def viewport(self):
+        x = 38 if self.expanded else 420
+        return Rect(x, 202, 799-x, 301)
+
+    def sync(self, s):
+        if self.track is not s.gps_track:
+            self.tiles.cancel()
+            self.track = s.gps_track
+            self.center = None
+            self.manual = None
+            self.zoom = 19 if s.transport == "TEST" else 18
+            self.path_key = None
+        flight = getattr(s, "flight_control", None)
+        simulated = s.transport in ("TEST", "DEMO") or (
+            s.transport == "TCP" and flight is not None and flight.valid())
+        self.online = self.manual if self.manual is not None else self.auto_sim and simulated
+        if not self.online or s.map_position() is None:
+            self.tiles.cancel()
+
+    def action(self, panel, name):
+        self.sync(panel.s)
+        if name == "map_layer":
+            self.manual = not self.online
+            self.sync(panel.s)
+        elif name == "map_size":
+            self.expanded = not self.expanded
+        elif name in ("map_minus", "map_plus"):
+            self.zoom = max(3, min(MAX_DISPLAY_ZOOM, self.zoom + (1 if name == "map_plus" else -1)))
+        elif name == "map_credit":
+            QDesktopServices.openUrl(QUrl(OSM_CREDIT))
+
+    def _path(self, center, world):
+        key = (center, world, len(self.track), self.track[-1] if self.track else None)
+        if self.path_key != key:
+            path, last = QPainterPath(), None
+            for pos in self.track:
+                if pos is None or abs(pos[0]) > MAX_MAP_LAT:
+                    last = None
+                    continue
+                x, y = pixel_offset(pos, center, world)
+                if last is None or abs(x - last) > world / 2:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+                last = x
+            self.path_key, self.path = key, path
+        return self.path
+
+    def _background(self, d, view, center, live):
+        # Coordinates relative to the middle of the viewport.
+        w, h = view.width(), view.height()
+        d.box(-w/2, -h/2, w, h, 0, grad(0, -h/2, 0, h, "#14293b", "#0d1c2a"))
+        dx, dy = ((-v * (256 << self.zoom)) % 48 for v in center)
+        for x in range(-480, 480, 48):
+            d.line(x+dx, -h/2, x+dx, h/2, "#213b4d")
+            d.line(-w/2, x+dy, w/2, x+dy, "#213b4d")
+        if not self.online:
+            return "좌표 격자"
+        missing = False
+        # Allow closer inspection of short SITL movements without requesting unsupported zooms.
+        z = min(self.zoom, MAX_TILE_ZOOM)
+        scale = 1 << (self.zoom - z)
+        for key, left, top in visible_tiles(center, z, w/scale, h/scale):
+            image = self.tiles.image(key, live)
+            if image is None:
+                missing = True
+            else:
+                d.p.drawImage(Rect(round(left*scale), round(top*scale), 256*scale, 256*scale), image)
+        d.box(-w/2, -h/2, w, h, 0, fade("#0c1c2c", 34))
+        if missing:
+            return "배경 연결 대기" if time.monotonic() < self.tiles.retry_at else "지도 불러오는 중"
+        return ""
+
+    def _overlay(self, d, s, center, pos):
+        world = 256 << self.zoom
+        path = self._path(center, world)
+        d.p.setBrush(EMPTY)
+        for c, width in [("#102235", 6), (MINT, 3)]:
+            d.p.setPen(pen(c, width))
+            d.p.drawPath(path)
+        if s.gps_start is not None:
+            sx, sy = pixel_offset(s.gps_start, center, world)
+            if math.hypot(sx, sy) > 21:
+                d.circle(sx, sy, 5, ORANGE, "#102235", 2)
+        if not pos:
+            return
+        yaw = s.get("yaw")
+        if yaw is None:
+            yaw = s.get("gps_heading")
+        d.circle(0, 0, 20, fade("#102235", 170), fade(MINT, 180), 1.4)
+        if yaw is None:
+            d.circle(0, 0, 7, MINT, FG, 2)
+        else:
+            d.p.save()
+            d.p.rotate(yaw)
+            d.poly([(0,-16), (11,12), (0,7), (-11,12)], MINT, "#092032", 2)
+            d.poly([(0,-11), (0,5), (-7,9)], "#cffff8")
+            d.p.restore()
+
+    def draw(self, panel):
+        d, s = panel.d, panel.s
+        self.sync(s)
+        view = self.viewport
+        x, y, w, h = view.x(), view.y(), view.width(), view.height()
+        d.box(x-14, 146, w+28, 411, 14, CARD, EDGE)
+        panel.title(x+4, 175, "GPS 지도", "path")
+        panel.button("map_layer", 550, 161, 90, 30, "배경 끄기" if self.online else "지도 켜기",
+                     active=self.online)
+        panel.button("map_minus", 648, 161, 34, 30, "−", enabled=self.zoom > 3)
+        panel.button("map_plus", 688, 161, 34, 30, "+", enabled=self.zoom < MAX_DISPLAY_ZOOM)
+        panel.button("map_size", 730, 161, 69, 30, "나란히" if self.expanded else "크게")
+        pos = s.map_position()
+        outside = pos is not None and abs(pos[0]) > MAX_MAP_LAT
+        if outside:
+            pos = None
+        if pos:
+            self.center = pos
+        elif self.center is None:
+            self.center = next((p for p in reversed(self.track) if p and abs(p[0]) <= MAX_MAP_LAT), None)
+        d.p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(view, 8, 8)
+        d.p.setClipPath(clip)
+        d.p.translate(view.center())
+        center = mercator(*self.center) if self.center else (0, 0)
+        layer = self._background(d, view, center, bool(pos)) if self.center else ""
+        if self.center:
+            self._overlay(d, s, center, pos)
+        else:
+            d.box(-w/2, -h/2, w, h, 0, "#0e1924")
+            for radius in (42, 80, 118):
+                d.circle(0, 0, radius, None, "#1c3448")
+        if not pos:
+            if outside:
+                reason = "지도 지원 위도 범위 밖"
+            elif s.link in ("OFF", "LOST", "HOLD"):
+                reason = {"OFF": "연결 종료", "LOST": "통신 두절", "HOLD": "수신 중지"}[s.link]
+            elif (s.usb or "fix" in s.updated) and not 2 <= (s.get("fix") or 0) <= 8:
+                reason = "GPS 위치 확정 대기"
+            else:
+                reason = "위치 데이터 수신 대기"
+            d.box(-w/2, -h/2, w, h, 0, fade("#06111d", 178 if self.center else 30))
+            d.txt(0, -11, reason, 16, ORANGE if self.center else FG, True, "c")
+            d.txt(0, 16, "이전 궤적만 표시 중" if self.center else "좌표가 수신되면 기체를 표시해",
+                  13, FG if self.center else MUT, False, "c")
+        d.p.restore()
+
+        ink = "#10202e"
+        if self.center:
+            d.circle(773, 229, 17, ink)
+            d.txt(773, 223, "N", 10, FG, True, "c")
+            d.poly([(773,228), (778,240), (773,237), (768,240)], MINT)
+            dist, length = map_scale(self.center[0], self.zoom)
+            text = f"{dist:g} m" if dist < 1000 else f"{dist/1000:g} km"
+            end = x+18+length
+            d.box(x+9, 468, length+75, 26, 6, ink)
+            d.line(x+18, 484, end, 484, FG, 1.5)
+            for i in (x+18, end):
+                d.line(i, 479, i, 484, FG, 1.5)
+            d.txt(end+8, 480, text, 12, FG, True)
+            if self.online:
+                d.box(609, 470, 181, 24, 5, ink)
+                d.txt(700, 481, "© OpenStreetMap contributors", 12, MINT if panel.hover == "map_credit" else FG, False, "c")
+                panel.zones.append(("map_credit", Rect(609, 470, 181, 24)))
+            if layer and pos:
+                d.box(x+9, 212, 116, 25, 6, ink)
+                d.txt(x+67, 224, layer, 12, FG, True, "c")
+        d.box(x, y, w, h, 8, None, EDGE)
+        if panel.hover == "map_layer" and not self.online:
+            d.txt(x+w/2, 528, "켜면 OpenStreetMap에 주변 지도 영역을 요청해", 13, FG, True, "c")
+            return
+        fix, sats = s.get("fix"), s.get("satellites")
+        if s.transport in ("TEST", "DEMO"):
+            source = "모의 GPS" if s.usb else "가상 GPS"
+            colour = VIOLET
+        elif s.transport == "TCP":
+            source, colour = "SITL", BLUE
+        else:
+            source, colour = s.transport, MINT
+        if not pos:
+            colour = MUT
+        d.circle(x+8, 529, 3.5, colour)
+        d.txt(x+19, 528, source, 13, colour, True)
+        if pos:
+            desc = {2:"2D FIX", 3:"3D FIX", 4:"DGPS", 5:"RTK FLOAT", 6:"RTK FIX",
+                    7:"STATIC", 8:"PPP"}.get(fix, "가상 좌표" if s.fc else "FC 추정 위치")
+            if sats is not None:
+                desc += f"   ·   위성 {sats}"
+            d.txt(x+108, 528, desc, 13, FG, True)
+            d.txt(793, 528, "기체 추적 중", 13, MINT, True, "r")
+        else:
+            d.txt(793, 528, "현재 위치 없음", 13, MUT, False, "r")
 
 
 # ==== sitl_control.py ====
@@ -2209,9 +2589,9 @@ def pad_input():
 
 
 class Panel(QWidget):
-    def __init__(self):
+    def __init__(self, *, auto_sim_map=False):
         super().__init__()
-        self.setWindowTitle("IEA GCS 0.7.0")
+        self.setWindowTitle("IEA GCS 0.7.1")
         self.com_list = []
         self.selected_com = None
         self.baud = 115200
@@ -2229,6 +2609,7 @@ class Panel(QWidget):
         p.end()
         self.setWindowIcon(QIcon(icon))
         self.s = Station()
+        self.gps = GpsMap(self, auto_sim_map)
         self.tab = 0
         self.top = False
         self.pad = False
@@ -2300,7 +2681,7 @@ class Panel(QWidget):
             label = "ArduCopter SITL  /  키보드 비행 F5"
         else:
             label = "내장 가상 FC" if s.fc else "UDP 텔레메트리"
-        title = "IEA GCS 0.7.0  ·  " + label
+        title = "IEA GCS 0.7.1  ·  " + label
         if self.windowTitle() != title:
             self.setWindowTitle(title)
 
@@ -2346,6 +2727,15 @@ class Panel(QWidget):
 
     def mouseReleaseEvent(self, e):
         self.held = None
+
+    def wheelEvent(self, e):
+        point = (e.position() - self.offset) / self.scale
+        steps = e.angleDelta().y()
+        if self.tab == 0 and self.gps.viewport.contains(point) and steps:
+            self.action("map_plus" if steps > 0 else "map_minus")
+            e.accept()
+            return
+        super().wheelEvent(e)
 
     def leaveEvent(self, e):
         self.held = self.hover = None
@@ -2430,8 +2820,13 @@ class Panel(QWidget):
 
     def action(self, a):
         s = self.s
+        if a.startswith("map_"):
+            self.gps.action(self, a)
+            self.update()
+            return
         if a.startswith("usb_"):
             self.usb_action(a)
+            self.gps.sync(s)
             self.update()
             return
         if a.startswith("key"):
@@ -2440,6 +2835,8 @@ class Panel(QWidget):
         if a.startswith("tab"):
             self.clear()
             self.tab = int(a[-1])
+            if self.tab != 0:
+                self.gps.tiles.cancel()
         elif a in ("profile_model", "profile_gains"):
             self.show_gains = a == "profile_gains"
         elif a == "pause" and s.fc and not s.drop:
@@ -2476,6 +2873,7 @@ class Panel(QWidget):
                     self.pad = False
                     self.tab = 0
                 self.zoom = 1
+                self.gps.sync(s)
                 self.last = time.monotonic()
             except OSError as err:
                 QMessageBox.warning(
@@ -2498,6 +2896,7 @@ class Panel(QWidget):
         self.update()
 
     def closeEvent(self, e):
+        self.gps.tiles.cancel()
         self.s.close()
         self.timer.stop()
         super().closeEvent(e)
@@ -2641,7 +3040,8 @@ class Panel(QWidget):
             hint = "SITL  /  F5" if s.transport == "TCP" else "모니터링"
             d.txt(1160, 108, f"{s.host}  /  {s.transport} {s.port}   ·   {hint}", 14, BLUE, True, "r")
             self.button("reset", 1184, 90, 132, 36, "기록 초기화", icon="reset")
-        if (s.transport == "TCP" or (s.usb and s.link == "OK")) and self.tab in (0,1):
+        if (s.transport == "TCP" or (s.usb and s.link == "OK") or
+                (self.tab == 0 and s.transport in ("DEMO", "UDP"))) and self.tab in (0,1):
             name, coords, campus = s.site_readout()
             tint = MUT if campus is None else MINT if campus else ORANGE
             d.circle(450, 109, 3.5, tint)
@@ -2672,29 +3072,27 @@ class Panel(QWidget):
         t = int(s.t)
         d.txt(1314, 835, f"{t // 3600:02}:{t // 60 % 60:02}:{t % 60:02}", 17, FG, True, "r", True)
 
-    def dashboard(self):
+    def attitude_card(self, roll, pitch, yaw):
         d, s = self.d, self.s
-        d.box(24, 146, 789, 411, 14, grad(24, 146, 0, 411, "#142331", "#101922"), EDGE)
+        d.box(24, 146, 366, 411, 14, grad(24, 146, 0, 411, "#142331", "#101922"), EDGE)
         self.title(45, 175, "기체 자세", "cube")
+        self.button("view", 253, 161, 119, 30, "사선으로 보기" if self.top else "위에서 보기")
+        for i in range(51, 381, 24):
+            for j in range(231, 478, 24):
+                d.circle(i, j, 0.85, "#304253")
+        d.glow(207, 350, 178, "#1682a7", 24)
         if s.transport == "TCP" and hasattr(s, "flight_control"):
             label, match = s.flight_control.profile_status()
             colour = MINT if match else ORANGE if match is False else MUT
-            d.txt(649, 175, f"IEA Quad X   ·   {label}   /   4", 13, colour, True, "r")
-        self.button("view", 673, 161, 119, 30, "사선으로 보기" if self.top else "위에서 보기")
-        for i in range(44, 800, 24):
-            for j in range(211, 478, 24):
-                d.circle(i, j, 0.85, "#304253")
-        d.glow(419, 353, 220, "#1682a7", 19)
-        roll, pitch, yaw = map(s.get, ["roll", "pitch", "yaw"])
-        valid = None not in (roll, pitch, yaw)
-        if valid:
+            d.txt(207, 211, f"IEA Quad X   ·   {label}   /   4", 13, colour, True, "c")
+        if None not in (roll, pitch, yaw):
             d.p.save()
-            d.p.setClipRect(Rect(26, 187, 783, 297))
+            d.p.setClipRect(Rect(26, 223, 362, 261))
             d.drone(
-                419,
-                338,
-                692,
-                297,
+                207,
+                351,
+                348,
+                258,
                 roll,
                 pitch,
                 yaw,
@@ -2707,14 +3105,14 @@ class Panel(QWidget):
                 "HOLD": "송수신 차단  ·  타임아웃 확인 중",
                 "WAIT": "MAVLink HEARTBEAT 수신 대기",
                 "LOST": "통신 두절  ·  데이터 표시 중지",
-                "OFF": "포트 닫힘  ·  4번 연결 설정에서 시작해 줘.",
+                "OFF": "포트 닫힘",
             }.get(s.link, "자세 데이터 수신 대기")
-            d.txt(419, 328, msg, 19, RED if s.link == "LOST" else MUT, True, "c")
+            d.txt(207, 328, msg, 16, RED if s.link == "LOST" else MUT, True, "c")
             d.txt(
-                419,
+                207,
                 363,
-                (s.usb.error or ("4번 연결 설정에서 계기 데이터 요청을 눌러 줘."
-                                 if s.can_request_instruments() else "4번 연결 설정에서 수신 상태를 확인해 줘."))
+                ("4번 연결 설정에서 계기 데이터를 요청해 줘."
+                 if s.can_request_instruments() else "4번 연결 설정에서 수신 상태를 확인해 줘.")
                 if s.usb else "오른쪽 위의 통신 복구 버튼을 눌러 줘."
                 if s.drop
                 else (
@@ -2722,19 +3120,26 @@ class Panel(QWidget):
                     if s.transport == "TCP"
                     else "연결 설정에서 출력 주소와 수신 포트를 확인해 줘."
                 ),
-                14,
+                13,
                 MUT,
                 False,
                 "c",
             )
-        d.line(44, 485, 793, 485)
+        d.line(42, 485, 372, 485)
         for i, (k, v) in enumerate(zip(("ROLL", "PITCH", "YAW"), (roll, pitch, yaw))):
-            xx = 68 + 254 * i
-            d.circle(xx, 521, 4, DOTS[i])
-            d.txt(xx + 13, 520, k, 13, MUT, True)
-            d.txt(xx + 188, 522, fmt(v, 1, "°"), 25, FG, True, "r", True)
+            xx = 91 + 116 * i
+            d.txt(xx, 505, k, 12, DOTS[i], True, "c")
+            d.txt(xx, 531, fmt(v, 1, "°"), 22, FG, True, "c", True)
             if i < 2:
-                d.line(xx + 223, 506, xx + 223, 537)
+                d.line(xx + 58, 501, xx + 58, 540)
+
+    def dashboard(self):
+        d, s = self.d, self.s
+        roll, pitch, yaw = map(s.get, ["roll", "pitch", "yaw"])
+        valid = None not in (roll, pitch, yaw)
+        if not self.gps.expanded:
+            self.attitude_card(roll, pitch, yaw)
+        self.gps.draw(self)
         d.box(829, 146, 487, 229, 14, CARD, EDGE)
         self.title(850, 175, "비행 계기", "cross")
         d.txt(1295, 176, "LOCAL  /  " + s.alt_ref, 12, DIM, True, "r", True)
@@ -3156,7 +3561,7 @@ class Panel(QWidget):
             "일부 미확인": "응답이 없는 항목은 — 로 표시돼. SITL 버전에 따라 지원 항목이 달라.",
         }.get(label, "SITL이 연결되고 시동이 꺼져 있으면 기체 설정을 자동으로 읽어 와.")
         d.txt(705, 731, hint, 14, colour, True)
-        d.txt(705, 765, "IEA GCS   /   0.7.0     •     SITL ONLY", 13, DIM, True, "l", True)
+        d.txt(705, 765, "IEA GCS   /   0.7.1     •     SITL ONLY", 13, DIM, True, "l", True)
 
     def usb_settings(self):
         s, d = self.s, self.d
@@ -3227,7 +3632,7 @@ class Panel(QWidget):
         d.line(702, 648, 1292, 648)
         d.txt(704, 682, "프로펠러를 분리하고 시동이 꺼진 상태에서 점검해 줘.", 14, ORANGE, True)
         d.txt(704, 718, "기본은 수신 전용이야. 계기 데이터 요청을 누르면 전송 주기를 지정해.", 14, MUT)
-        d.txt(704, 757, "IEA GCS   /   0.7.0     •     USB MONITOR", 13, DIM, True, "l", True)
+        d.txt(704, 757, "IEA GCS   /   0.7.1     •     USB MONITOR", 13, DIM, True, "l", True)
 
     def settings(self):
         d, s = self.d, self.s
@@ -3342,7 +3747,7 @@ class Panel(QWidget):
         ]
         for i, line in enumerate(lines):
             d.txt(704, 578 + i * 38, line, 14, MUT)
-        d.txt(704, 758, "IEA GCS   /   0.7.0     •     SIMULATION ONLY", 13, DIM, True, "l", True)
+        d.txt(704, 758, "IEA GCS   /   0.7.1     •     SIMULATION ONLY", 13, DIM, True, "l", True)
 
 
 def main():
@@ -3350,7 +3755,7 @@ def main():
     app.setApplicationName("IEA GCS")
     app.setApplicationDisplayName("IEA GCS")
     fonts()
-    panel = Panel()
+    panel = Panel(auto_sim_map="--check" not in sys.argv)
     if "--check" in sys.argv:
         install_flight(panel)
         if not panel.sim_window.motion_ok:
@@ -3367,9 +3772,11 @@ def main():
         panel.s.select_usb()
         panel.s.connect_usb(sample=True)
         panel.advance(.1)
+        panel.tab = 0
         panel.sim_window.redraw()
         if (panel.s.transport != "TEST" or panel.s.link != "OK" or panel.s.get("volts") != 15.84
-                or panel.s.flight_control.valid() or panel.s.outbox or panel.grab().isNull()):
+                or panel.s.map_position() is None or panel.s.flight_control.valid()
+                or panel.s.outbox or panel.grab().isNull() or panel.gps.tiles.manager is not None):
             return 5
         panel.close()
         return 0

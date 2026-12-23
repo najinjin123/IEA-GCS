@@ -6,11 +6,8 @@ import math
 import socket
 import select
 
-from flight import Wire, VirtualFC, clamp, mav
+from flight import Wire, VirtualFC, clamp, mav, INHA_LAT, INHA_LON, demo_coordinates
 from fc_serial import UsbReceiver
-
-# WGS84 campus reference, for matching a fresh SITL position only.
-INHA_LAT, INHA_LON = 37.44941, 126.65343
 
 FIELDS = (
     "roll",
@@ -103,6 +100,9 @@ class Station:
         self.updated = {}
         self.history = deque(maxlen=18000)
         self.track = deque(maxlen=5000)
+        self.gps_track = deque(maxlen=2400)
+        self.gps_start = None
+        self.last_position_time = None
         self.inputs = (0, 0, 0, 0)
         self.last_axes = (0, 0, 500, 0)
         self.alt_ref = "NED"
@@ -139,6 +139,7 @@ class Station:
         was_active = self.usb.active
         self.usb.error = error
         self.usb.close()
+        self._gps_gap()
         self.source = self.beat = self.last_msg = None
         self.ardu_quad = False
         self.state.clear()
@@ -258,6 +259,7 @@ class Station:
                 raise ConnectionError
         except OSError:
             self._close_tcp()
+            self._gps_gap()
             self.retry_at = self.t + 1.5
             self.reason = "SITL 실행 확인 중  ·  자동 재연결"
             self.state.clear()
@@ -305,18 +307,59 @@ class Station:
             self.updated[k] = self.t
             self.state[k] = v if v is not None and math.isfinite(v) and abs(v) < 1e7 else None
 
+    def map_position(self):
+        """Fused MAVLink position. Never put a missing physical fix at the demo origin."""
+        if self.fc:
+            east, north = self.get("east"), self.get("north")
+            return None if None in (east, north) else demo_coordinates(east, north)
+        if self.usb or "fix" in self.updated:
+            fix = self.get("fix")
+            if fix is None or not 2 <= fix <= 8:
+                return None
+        lat, lon = self.get("latitude"), self.get("longitude")
+        if None in (lat, lon):
+            return None
+        return lat, lon
+
+    def _gps_gap(self):
+        if self.gps_track and self.gps_track[-1] is not None:
+            self.gps_track.append(None)
+
+    def _log_position(self):
+        pos = self.map_position()
+        if pos is None:
+            self._gps_gap()
+            return
+        if self.last_position_time is not None and self.t - self.last_position_time > 1.5:
+            self._gps_gap()
+        self.last_position_time = self.t
+        if self.gps_start is None:
+            self.gps_start = pos
+        prev = self.gps_track[-1] if self.gps_track else None
+        if prev is not None:
+            dy = pos[0] - prev[0]
+            dx = (pos[1] - prev[1]) * math.cos(math.radians(pos[0]))
+            if math.hypot(dx, dy) * 111320 < .15:
+                return
+        self.gps_track.append(pos)
+
     def site_readout(self):
         """Never substitute the requested origin for the current MAVLink fix."""
-        lat, lon = self.get("latitude"), self.get("longitude")
+        pos = self.map_position()
         if self.usb:
             fix = self.get("fix")
-            if fix is None or fix < 2:
+            if fix is None or not 2 <= fix <= 8:
                 return "GPS 미수신" if fix is None else "위치 미확정", "", None
-            if lat is None or lon is None:
+            if pos is None:
                 return "좌표 대기", "", None
-            return "FC 추정 위치", f"{lat:.6f}°, {lon:.6f}°", None
-        if self.transport != "TCP" or lat is None or lon is None:
+            label = "모의 GPS" if self.usb.sample else "FC 추정 위치"
+            return label, f"{pos[0]:.6f}°, {pos[1]:.6f}°", None
+        if pos is None:
             return "GPS 수신 대기", "", None
+        lat, lon = pos
+        if self.transport in ("DEMO", "UDP"):
+            label = "가상 GPS" if self.fc else "FC 추정 위치"
+            return label, f"{lat:.6f}°, {lon:.6f}°", None
         east = (lon - INHA_LON) * 111320 * math.cos(math.radians(INHA_LAT))
         north = (lat - INHA_LAT) * 111320
         near = math.hypot(east, north) <= 450
@@ -374,15 +417,20 @@ class Station:
                 )
             elif kind == "GPS_RAW_INT":
                 self.publish(fix=m.fix_type, satellites=None if m.satellites_visible == 255 else m.satellites_visible)
+                if not 2 <= m.fix_type <= 8:
+                    self._gps_gap()
+                    self.publish(latitude=None, longitude=None)
             elif kind == "LOCAL_POSITION_NED":
                 self.alt_ref = "NED"
                 self.publish(east=m.y, north=m.x, alt=-m.z, speed=math.hypot(m.vx, m.vy), vz=-m.vz)
                 self.updated["ned"] = self.t
             elif kind == "GLOBAL_POSITION_INT":
+                self.publish(gps_heading=m.hdg / 100 if 0 <= m.hdg < 36000 else None)
                 if (abs(m.lat)<=900000000 and abs(m.lon)<=1800000000
                         and (m.lat or m.lon)):
                     self.publish(latitude=m.lat*1e-7, longitude=m.lon*1e-7)
                 else:
+                    self._gps_gap()
                     self.publish(latitude=None, longitude=None)
                 if self.t - self.updated.get("ned", -100) > 1.5:
                     self.alt_ref = "HOME"
@@ -409,6 +457,7 @@ class Station:
 
     def toggle_drop(self):
         if self.fc and not self.paused:
+            self._gps_gap()
             self.drop = not self.drop
             self.inputs = (0, 0, 0, 0)
 
@@ -445,6 +494,7 @@ class Station:
                 self.ingest(data)
         if self.t >= self.next_log:
             self.next_log = self.t + 0.099
+            self._log_position()
             s = {k: self.get(k) for k in FIELDS}
             self.history.append(dict(t=self.t, link=self.link, **s))
             if s["east"] is not None and s["north"] is not None:

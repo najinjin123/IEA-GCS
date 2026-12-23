@@ -35,6 +35,7 @@ from drawing import (
     Rect,
 )
 from station import Station
+from gps_map import GpsMap
 from fc_serial import BAUD_RATES, com_ports
 from flight import clamp
 from sitl_control import install_flight
@@ -102,9 +103,9 @@ def pad_input():
 
 
 class Panel(QWidget):
-    def __init__(self):
+    def __init__(self, *, auto_sim_map=False):
         super().__init__()
-        self.setWindowTitle("IEA GCS 0.7.0")
+        self.setWindowTitle("IEA GCS 0.7.1")
         self.com_list = []
         self.selected_com = None
         self.baud = 115200
@@ -122,6 +123,7 @@ class Panel(QWidget):
         p.end()
         self.setWindowIcon(QIcon(icon))
         self.s = Station()
+        self.gps = GpsMap(self, auto_sim_map)
         self.tab = 0
         self.top = False
         self.pad = False
@@ -193,7 +195,7 @@ class Panel(QWidget):
             label = "ArduCopter SITL  /  키보드 비행 F5"
         else:
             label = "내장 가상 FC" if s.fc else "UDP 텔레메트리"
-        title = "IEA GCS 0.7.0  ·  " + label
+        title = "IEA GCS 0.7.1  ·  " + label
         if self.windowTitle() != title:
             self.setWindowTitle(title)
 
@@ -239,6 +241,15 @@ class Panel(QWidget):
 
     def mouseReleaseEvent(self, e):
         self.held = None
+
+    def wheelEvent(self, e):
+        point = (e.position() - self.offset) / self.scale
+        steps = e.angleDelta().y()
+        if self.tab == 0 and self.gps.viewport.contains(point) and steps:
+            self.action("map_plus" if steps > 0 else "map_minus")
+            e.accept()
+            return
+        super().wheelEvent(e)
 
     def leaveEvent(self, e):
         self.held = self.hover = None
@@ -323,8 +334,13 @@ class Panel(QWidget):
 
     def action(self, a):
         s = self.s
+        if a.startswith("map_"):
+            self.gps.action(self, a)
+            self.update()
+            return
         if a.startswith("usb_"):
             self.usb_action(a)
+            self.gps.sync(s)
             self.update()
             return
         if a.startswith("key"):
@@ -333,6 +349,8 @@ class Panel(QWidget):
         if a.startswith("tab"):
             self.clear()
             self.tab = int(a[-1])
+            if self.tab != 0:
+                self.gps.tiles.cancel()
         elif a in ("profile_model", "profile_gains"):
             self.show_gains = a == "profile_gains"
         elif a == "pause" and s.fc and not s.drop:
@@ -369,6 +387,7 @@ class Panel(QWidget):
                     self.pad = False
                     self.tab = 0
                 self.zoom = 1
+                self.gps.sync(s)
                 self.last = time.monotonic()
             except OSError as err:
                 QMessageBox.warning(
@@ -391,6 +410,7 @@ class Panel(QWidget):
         self.update()
 
     def closeEvent(self, e):
+        self.gps.tiles.cancel()
         self.s.close()
         self.timer.stop()
         super().closeEvent(e)
@@ -534,7 +554,8 @@ class Panel(QWidget):
             hint = "SITL  /  F5" if s.transport == "TCP" else "모니터링"
             d.txt(1160, 108, f"{s.host}  /  {s.transport} {s.port}   ·   {hint}", 14, BLUE, True, "r")
             self.button("reset", 1184, 90, 132, 36, "기록 초기화", icon="reset")
-        if (s.transport == "TCP" or (s.usb and s.link == "OK")) and self.tab in (0,1):
+        if (s.transport == "TCP" or (s.usb and s.link == "OK") or
+                (self.tab == 0 and s.transport in ("DEMO", "UDP"))) and self.tab in (0,1):
             name, coords, campus = s.site_readout()
             tint = MUT if campus is None else MINT if campus else ORANGE
             d.circle(450, 109, 3.5, tint)
@@ -565,29 +586,27 @@ class Panel(QWidget):
         t = int(s.t)
         d.txt(1314, 835, f"{t // 3600:02}:{t // 60 % 60:02}:{t % 60:02}", 17, FG, True, "r", True)
 
-    def dashboard(self):
+    def attitude_card(self, roll, pitch, yaw):
         d, s = self.d, self.s
-        d.box(24, 146, 789, 411, 14, grad(24, 146, 0, 411, "#142331", "#101922"), EDGE)
+        d.box(24, 146, 366, 411, 14, grad(24, 146, 0, 411, "#142331", "#101922"), EDGE)
         self.title(45, 175, "기체 자세", "cube")
+        self.button("view", 253, 161, 119, 30, "사선으로 보기" if self.top else "위에서 보기")
+        for i in range(51, 381, 24):
+            for j in range(231, 478, 24):
+                d.circle(i, j, 0.85, "#304253")
+        d.glow(207, 350, 178, "#1682a7", 24)
         if s.transport == "TCP" and hasattr(s, "flight_control"):
             label, match = s.flight_control.profile_status()
             colour = MINT if match else ORANGE if match is False else MUT
-            d.txt(649, 175, f"IEA Quad X   ·   {label}   /   4", 13, colour, True, "r")
-        self.button("view", 673, 161, 119, 30, "사선으로 보기" if self.top else "위에서 보기")
-        for i in range(44, 800, 24):
-            for j in range(211, 478, 24):
-                d.circle(i, j, 0.85, "#304253")
-        d.glow(419, 353, 220, "#1682a7", 19)
-        roll, pitch, yaw = map(s.get, ["roll", "pitch", "yaw"])
-        valid = None not in (roll, pitch, yaw)
-        if valid:
+            d.txt(207, 211, f"IEA Quad X   ·   {label}   /   4", 13, colour, True, "c")
+        if None not in (roll, pitch, yaw):
             d.p.save()
-            d.p.setClipRect(Rect(26, 187, 783, 297))
+            d.p.setClipRect(Rect(26, 223, 362, 261))
             d.drone(
-                419,
-                338,
-                692,
-                297,
+                207,
+                351,
+                348,
+                258,
                 roll,
                 pitch,
                 yaw,
@@ -600,14 +619,14 @@ class Panel(QWidget):
                 "HOLD": "송수신 차단  ·  타임아웃 확인 중",
                 "WAIT": "MAVLink HEARTBEAT 수신 대기",
                 "LOST": "통신 두절  ·  데이터 표시 중지",
-                "OFF": "포트 닫힘  ·  4번 연결 설정에서 시작해 줘.",
+                "OFF": "포트 닫힘",
             }.get(s.link, "자세 데이터 수신 대기")
-            d.txt(419, 328, msg, 19, RED if s.link == "LOST" else MUT, True, "c")
+            d.txt(207, 328, msg, 16, RED if s.link == "LOST" else MUT, True, "c")
             d.txt(
-                419,
+                207,
                 363,
-                (s.usb.error or ("4번 연결 설정에서 계기 데이터 요청을 눌러 줘."
-                                 if s.can_request_instruments() else "4번 연결 설정에서 수신 상태를 확인해 줘."))
+                ("4번 연결 설정에서 계기 데이터를 요청해 줘."
+                 if s.can_request_instruments() else "4번 연결 설정에서 수신 상태를 확인해 줘.")
                 if s.usb else "오른쪽 위의 통신 복구 버튼을 눌러 줘."
                 if s.drop
                 else (
@@ -615,19 +634,26 @@ class Panel(QWidget):
                     if s.transport == "TCP"
                     else "연결 설정에서 출력 주소와 수신 포트를 확인해 줘."
                 ),
-                14,
+                13,
                 MUT,
                 False,
                 "c",
             )
-        d.line(44, 485, 793, 485)
+        d.line(42, 485, 372, 485)
         for i, (k, v) in enumerate(zip(("ROLL", "PITCH", "YAW"), (roll, pitch, yaw))):
-            xx = 68 + 254 * i
-            d.circle(xx, 521, 4, DOTS[i])
-            d.txt(xx + 13, 520, k, 13, MUT, True)
-            d.txt(xx + 188, 522, fmt(v, 1, "°"), 25, FG, True, "r", True)
+            xx = 91 + 116 * i
+            d.txt(xx, 505, k, 12, DOTS[i], True, "c")
+            d.txt(xx, 531, fmt(v, 1, "°"), 22, FG, True, "c", True)
             if i < 2:
-                d.line(xx + 223, 506, xx + 223, 537)
+                d.line(xx + 58, 501, xx + 58, 540)
+
+    def dashboard(self):
+        d, s = self.d, self.s
+        roll, pitch, yaw = map(s.get, ["roll", "pitch", "yaw"])
+        valid = None not in (roll, pitch, yaw)
+        if not self.gps.expanded:
+            self.attitude_card(roll, pitch, yaw)
+        self.gps.draw(self)
         d.box(829, 146, 487, 229, 14, CARD, EDGE)
         self.title(850, 175, "비행 계기", "cross")
         d.txt(1295, 176, "LOCAL  /  " + s.alt_ref, 12, DIM, True, "r", True)
@@ -1049,7 +1075,7 @@ class Panel(QWidget):
             "일부 미확인": "응답이 없는 항목은 — 로 표시돼. SITL 버전에 따라 지원 항목이 달라.",
         }.get(label, "SITL이 연결되고 시동이 꺼져 있으면 기체 설정을 자동으로 읽어 와.")
         d.txt(705, 731, hint, 14, colour, True)
-        d.txt(705, 765, "IEA GCS   /   0.7.0     •     SITL ONLY", 13, DIM, True, "l", True)
+        d.txt(705, 765, "IEA GCS   /   0.7.1     •     SITL ONLY", 13, DIM, True, "l", True)
 
     def usb_settings(self):
         s, d = self.s, self.d
@@ -1120,7 +1146,7 @@ class Panel(QWidget):
         d.line(702, 648, 1292, 648)
         d.txt(704, 682, "프로펠러를 분리하고 시동이 꺼진 상태에서 점검해 줘.", 14, ORANGE, True)
         d.txt(704, 718, "기본은 수신 전용이야. 계기 데이터 요청을 누르면 전송 주기를 지정해.", 14, MUT)
-        d.txt(704, 757, "IEA GCS   /   0.7.0     •     USB MONITOR", 13, DIM, True, "l", True)
+        d.txt(704, 757, "IEA GCS   /   0.7.1     •     USB MONITOR", 13, DIM, True, "l", True)
 
     def settings(self):
         d, s = self.d, self.s
@@ -1235,7 +1261,7 @@ class Panel(QWidget):
         ]
         for i, line in enumerate(lines):
             d.txt(704, 578 + i * 38, line, 14, MUT)
-        d.txt(704, 758, "IEA GCS   /   0.7.0     •     SIMULATION ONLY", 13, DIM, True, "l", True)
+        d.txt(704, 758, "IEA GCS   /   0.7.1     •     SIMULATION ONLY", 13, DIM, True, "l", True)
 
 
 def main():
@@ -1243,7 +1269,7 @@ def main():
     app.setApplicationName("IEA GCS")
     app.setApplicationDisplayName("IEA GCS")
     fonts()
-    panel = Panel()
+    panel = Panel(auto_sim_map="--check" not in sys.argv)
     if "--check" in sys.argv:
         install_flight(panel)
         if not panel.sim_window.motion_ok:
@@ -1260,9 +1286,11 @@ def main():
         panel.s.select_usb()
         panel.s.connect_usb(sample=True)
         panel.advance(.1)
+        panel.tab = 0
         panel.sim_window.redraw()
         if (panel.s.transport != "TEST" or panel.s.link != "OK" or panel.s.get("volts") != 15.84
-                or panel.s.flight_control.valid() or panel.s.outbox or panel.grab().isNull()):
+                or panel.s.map_position() is None or panel.s.flight_control.valid()
+                or panel.s.outbox or panel.grab().isNull() or panel.gps.tiles.manager is not None):
             return 5
         panel.close()
         return 0

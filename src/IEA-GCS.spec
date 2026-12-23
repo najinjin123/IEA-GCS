@@ -10,7 +10,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', 'lxml', 'PySide6.QtNetwork'],
+    excludes=['tkinter', 'lxml'],
     noarchive=False,
     optimize=0,
 )

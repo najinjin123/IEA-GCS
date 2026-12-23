@@ -4,6 +4,14 @@ from math import radians, sin, cos, exp
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
 
+INHA_LAT, INHA_LON = 37.44941, 126.65343
+
+
+def demo_coordinates(east, north):
+    """Short-range offset from the campus reference, for simulated inputs only."""
+    return INHA_LAT + north / 111320, INHA_LON + east / (111320 * cos(radians(INHA_LAT)))
+
+
 def clamp(v, lo, hi):
     return min(hi, max(lo, v))
 

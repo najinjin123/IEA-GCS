@@ -5,7 +5,7 @@ import re
 from typing import NamedTuple
 import serial
 from serial.tools import list_ports
-from flight import Wire, mav
+from flight import Wire, mav, demo_coordinates
 
 
 class ComPort(NamedTuple):
@@ -116,15 +116,24 @@ class SampleTelemetry:
         tx, send = self.sender.tx, self.sender.send
         ms = int(now*1000) & 0xffffffff
         frames = bytearray()
+        # A moving TEST signal, kept disarmed. Match the NED, GPS and attitude frames.
+        a = now * .15
+        east, north = 18 * (1 - math.cos(a)), 18 * math.sin(a)
+        ve, vn = 2.7 * math.sin(a), 2.7 * math.cos(a)
+        lat, lon = (round(v * 1e7) for v in demo_coordinates(east, north))
+        hdg = round(math.degrees(a) * 100) % 36000
         if now >= self.next_status:
             self.next_status = now + 1.
             frames += send(tx.heartbeat_encode(mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_ARDUPILOTMEGA,
                                                mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0, mav.MAV_STATE_STANDBY))
             frames += send(tx.sys_status_encode(0, 0, 0, 0, 15840, 31, 76, 0, 0, 0, 0, 0, 0))
-            frames += send(tx.gps_raw_int_encode(ms*1000, 1, 0, 0, 0, 65535, 65535, 65535, 65535, 0))
+            frames += send(tx.gps_raw_int_encode(ms*1000, 3, lat, lon, 20000, 100, 150, 270, hdg, 14))
             frames += send(tx.servo_output_raw_encode(ms*1000 & 0xffffffff, 0, 1000, 1000, 1000, 1000, 0, 0, 0, 0))
         if now >= self.next_att:
             self.next_att = now + .05
-            frames += send(tx.attitude_encode(ms, .2*math.sin(now), .13*math.sin(.7*now), .3, 0, 0, 0))
-            frames += send(tx.local_position_ned_encode(ms, 0, 0, 0, 0, 0, 0))
+            yaw = (a + math.pi) % (2*math.pi) - math.pi
+            frames += send(tx.attitude_encode(ms, .2*math.sin(now), .13*math.sin(.7*now), yaw, 0, 0, .15))
+            frames += send(tx.local_position_ned_encode(ms, north, east, 0, vn, ve, 0))
+            frames += send(tx.global_position_int_encode(ms, lat, lon, 20000, 0,
+                                                        round(vn*100), round(ve*100), 0, hdg))
         return bytes(frames)
