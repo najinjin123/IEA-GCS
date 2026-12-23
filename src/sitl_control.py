@@ -1,8 +1,8 @@
-"""Local ArduCopter SITL controls for IEA GCS 0.5.0."""
+"""Local ArduCopter SITL controls. These never drive the USB monitor."""
 
 import time as _clock
 import math as _math
-from airframe import IEA_EXPECTED
+from airframe import IEA_EXPECTED, iea_matches
 
 # MAV_CMD_DO_SET_MODE, COMPONENT_ARM_DISARM and NAV_TAKEOFF.
 # Discrete actions only. Continuous velocity targets live in FlightKeys.
@@ -44,7 +44,7 @@ class SimFlight:
         if not self.valid():
             return "연결 대기", None
         for name, value in self.profile_params.items():
-            if not _math.isclose(value, IEA_EXPECTED[name], rel_tol=1e-5):
+            if not iea_matches(name, value):
                 return "설정 다름", False
         if len(self.profile_params) == len(IEA_EXPECTED):
             return "사양 일치", True
@@ -806,9 +806,6 @@ class SimControlWindow(_W.QDialog):
         if ok and not f.armed and f.profile_status()[1] is False:
             warn = warn or "IEA Quad X와 설정이 달라. 4번 연결 설정에서 비교해 줘."
         self.warn.setText(warn)
-        title = "IEA GCS 0.5.0  ·  ArduCopter SITL  /  키보드 비행 F5"
-        if p.windowTitle() != title:
-            p.setWindowTitle(title)
 
 
 def install_flight(panel):

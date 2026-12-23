@@ -10,6 +10,21 @@ IEA_BATTERY_MAH = 4000
 IEA_CELLS = 4
 IEA_MOTORS = 4
 
+# ArduCopter MOT_PWM_TYPE enum. This is a SITL startup default only.
+# https://ardupilot.org/copter/docs/parameters.html#mot-pwm-type-output-pwm-type
+IEA_DSHOT_TYPE = 6
+_MOTOR_PROTOCOLS = {
+    0: "PWM", 1: "OneShot", 2: "OneShot125", 3: "Brushed",
+    4: "DShot150", 5: "DShot300", 6: "DShot600", 7: "DShot1200",
+    8: "PWMRange", 9: "PWMAngle",
+}
+
+
+def motor_protocol_name(value):
+    if value is None or not math.isfinite(value):
+        return "—"
+    return _MOTOR_PROTOCOLS.get(value, f"#{value:g}")
+
 # SunnySky X2216 III 880 KV, 14.8 V, APC 1047 static bench data.
 # https://en.rcsunnysky.com/x-fixedwingseries/44.html
 # Only interpolate near hover. 1650 gf is a brief bench reference.
@@ -43,11 +58,28 @@ def iea_model(mass=IEA_MASS_KG, diagonal=IEA_DIAGONAL_M):
 
 
 IEA_MODEL = iea_model()
-IEA_DEFAULTS = {
-    "FRAME_CLASS": 1, "FRAME_TYPE": 1, "BATT_CAPACITY": IEA_BATTERY_MAH,
+IEA_BASELINE = {
+    "FRAME_CLASS": 1, "FRAME_TYPE": 1, "MOT_PWM_TYPE": IEA_DSHOT_TYPE,
+    "BATT_CAPACITY": IEA_BATTERY_MAH,
     "SIM_BATT_VOLTAGE": IEA_MODEL["maxVoltage"],
     "SIM_BATT_CAP_AH": IEA_MODEL["battCapacityAh"],
 }
+# Only for the 1 kg IEA simulation, in ArduCopter 4.7+ units. The hover
+# estimate follows this model's static thrust scale, not a PWM fraction.
+_IEA_HOVER = math.floor(IEA_MODEL["hoverThrOut"] * 1000) / 1000
+# Two halvings of the default rate gains. With the ring inertia model,
+# angular acceleration per unit thrust input scales as 1/(diameter*hover).
+IEA_TUNE = {
+    "MOT_THST_HOVER": _IEA_HOVER,
+    "MOT_BAT_VOLT_MIN": round(3.3 * IEA_CELLS, 2),
+    "MOT_BAT_VOLT_MAX": IEA_MODEL["maxVoltage"],
+    "PSC_D_ACC_P": round(0.1 * _IEA_HOVER, 5),
+    "PSC_D_ACC_I": round(0.2 * _IEA_HOVER, 5),
+    **{f"ATC_RAT_{axis}_{term}": gain / 4
+       for axis in ("RLL", "PIT")
+       for term, gain in (("P", 0.135), ("I", 0.135), ("D", 0.0036))},
+}
+IEA_DEFAULTS = {**IEA_BASELINE, **IEA_TUNE}
 IEA_EXPECTED = {
     **IEA_DEFAULTS,
     "SIM_FRM_MASS": IEA_MODEL["mass"],
@@ -62,8 +94,15 @@ IEA_EXPECTED = {
 }
 
 
-def iea_files():
+def iea_matches(name, value):
+    # ArduCopter can learn the hover estimate in flight and save it on landing.
+    return math.isclose(value, IEA_EXPECTED[name], rel_tol=1e-5,
+                        abs_tol=0.015 if name == "MOT_THST_HOVER" else 0.0)
+
+
+def iea_files(*, baseline=False):
+    params = IEA_BASELINE if baseline else IEA_DEFAULTS
     return {
         "iea-x.json": json.dumps(IEA_MODEL, indent=2, allow_nan=False) + "\n",
-        "iea.parm": "".join(f"{key} {value}\n" for key, value in IEA_DEFAULTS.items()),
+        "iea.parm": "".join(f"{key} {value}\n" for key, value in params.items()),
     }

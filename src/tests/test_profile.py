@@ -9,7 +9,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
-from airframe import IEA_EXPECTED, IEA_MODEL, iea_files, iea_model
+from airframe import IEA_EXPECTED, IEA_MODEL, IEA_TUNE, iea_files, iea_model, motor_protocol_name
 from app import Panel, fonts
 from sitl_control import install_flight
 from station import Wire
@@ -45,10 +45,33 @@ class ModelTests(unittest.TestCase):
         self.assertIn('--use-dir=$simdir --add-param-file=$simdir/iea.parm', cmd)
         self.assertNotRegex(cmd, r'(--wipe|\s-w\s|--out=)')
         params = dict(line.split() for line in (SITL / "iea.parm").read_text().splitlines())
-        self.assertEqual({k: float(v) for k, v in params.items()}, {
-            "FRAME_CLASS": 1, "FRAME_TYPE": 1, "BATT_CAPACITY": 4000,
-            "SIM_BATT_VOLTAGE": 16.8, "SIM_BATT_CAP_AH": 4.0})
+        base = {
+            "FRAME_CLASS": 1, "FRAME_TYPE": 1, "MOT_PWM_TYPE": 6, "BATT_CAPACITY": 4000,
+            "SIM_BATT_VOLTAGE": 16.8, "SIM_BATT_CAP_AH": 4.0}
+        self.assertEqual({k: float(v) for k, v in params.items()}, {**base, **IEA_TUNE})
+        previous = iea_files(baseline=True)
+        self.assertEqual(previous['iea-x.json'], iea_files()['iea-x.json'])
+        self.assertEqual({k:float(v) for k,v in (line.split() for line in previous['iea.parm'].splitlines())}, base)
         self.assertTrue(all(len(k.encode("ascii")) <= 16 for k in IEA_EXPECTED))
+
+    def test_sitl_tuning(self):
+        self.assertEqual(IEA_TUNE, {
+            "MOT_THST_HOVER": .117, "MOT_BAT_VOLT_MIN": 13.2, "MOT_BAT_VOLT_MAX": 16.8,
+            "PSC_D_ACC_P": .0117, "PSC_D_ACC_I": .0234,
+            "ATC_RAT_RLL_P": .03375, "ATC_RAT_RLL_I": .03375, "ATC_RAT_RLL_D": .0009,
+            "ATC_RAT_PIT_P": .03375, "ATC_RAT_PIT_I": .03375, "ATC_RAT_PIT_D": .0009})
+
+    def test_dshot_startup_and_protocol_labels(self):
+        self.assertEqual(len(IEA_EXPECTED), 26)
+        self.assertEqual(IEA_EXPECTED["MOT_PWM_TYPE"], 6)
+        choices = [motor_protocol_name(i) for i in (0, 4, 5, 6, 7, 99, None)]
+        self.assertEqual(choices, ["PWM", "DShot150", "DShot300", "DShot600",
+                                   "DShot1200", "#99", "—"])
+        with TemporaryDirectory() as temp:
+            folder = stage.stage(Path(temp))
+            params = (folder / "iea.parm").read_text(encoding="ascii").splitlines()
+            self.assertEqual([s for s in params if s.startswith("MOT_PWM_TYPE")], ["MOT_PWM_TYPE 6"])
+            self.assertNotIn("MOT_PWM_TYPE", IEA_MODEL)
 
     def test_isolated_relaunch_preserves_state(self):
         with TemporaryDirectory() as temp:
@@ -134,7 +157,7 @@ class ReadbackTests(unittest.TestCase):
         self.assertIsNone(self.f.profile_status()[1])
 
     def test_profile_round_trip_and_mismatch(self):
-        for _ in range(6):
+        for _ in range(9):
             self.tick()
         self.assertEqual(set(self.f.profile_params), set(IEA_EXPECTED))
         self.assertEqual(self.f.profile_status(), ("사양 일치", True))
@@ -149,9 +172,67 @@ class ReadbackTests(unittest.TestCase):
         self.assertFalse(self.f.profile_params)
         self.assertEqual(self.f.profile_status(), ("연결 대기", None))
 
+    def test_tune_page_and_learned_hover(self):
+        for _ in range(9):
+            self.tick()
+        self.panel.action("profile_gains")
+        self.assertTrue(self.panel.show_gains)
+        self.send_param("MOT_THST_HOVER", .123)
+        self.assertTrue(self.f.profile_status()[1])
+        self.assertFalse(self.panel.grab().isNull())
+        for name, other in [("MOT_THST_HOVER", .39), ("ATC_RAT_RLL_D", .0036),
+                            ("PSC_D_ACC_I", .1), ("MOT_BAT_VOLT_MIN", 9.6)]:
+            self.send_param(name, other)
+            self.assertFalse(self.f.profile_status()[1])
+            self.send_param(name, IEA_EXPECTED[name])
+        self.panel.action("profile_model")
+        self.assertFalse(self.panel.show_gains)
+        self.assertTrue(self.f.profile_status()[1])
+
     def test_partial_support_never_confirms_model(self):
         for _ in range(14):
             self.tick(reply=False)
         self.send_param("FRAME_TYPE", 1)
         self.assertEqual(self.f.profile_status(), ("일부 미확인", None))
         self.assertFalse(self.panel.grab().isNull())
+
+    def test_dshot_readback_matches_only_current_peer(self):
+        self.assertNotIn("DShot", self.panel.channel_caption()[0])
+        for _ in range(9):
+            self.tick()
+        self.assertEqual(self.f.profile_status(), ("사양 일치", True))
+        self.assertIn("DShot600", self.panel.channel_caption()[0])
+        self.send_param("MOT_PWM_TYPE", 0, Wire(2, 1))
+        self.assertIn("DShot600", self.panel.channel_caption()[0])
+        for value, label in ((0, "PWM"), (5, "DShot300"), (7, "DShot1200")):
+            self.send_param("MOT_PWM_TYPE", value)
+            self.assertEqual(self.f.profile_status(), ("설정 다름", False))
+            self.assertIn(label, self.panel.channel_caption()[0])
+        self.send_param("MOT_PWM_TYPE", 6)
+        self.assertTrue(self.f.profile_status()[1])
+        self.t += 3
+        self.assertNotIn("DShot", self.panel.channel_caption()[0])
+        self.s.reset()
+        self.assertNotIn("DShot", self.panel.channel_caption()[0])
+
+    def test_missing_protocol_and_channel_units(self):
+        queries = []
+        for _ in range(14):
+            for name in self.tick(reply=False):
+                queries.append(name)
+                if name != "MOT_PWM_TYPE":
+                    self.send_param(name, IEA_EXPECTED[name])
+        self.assertGreaterEqual(queries.count("MOT_PWM_TYPE"), 2)
+        self.assertEqual(len(self.f.profile_params), len(IEA_EXPECTED)-1)
+        self.assertEqual(self.f.profile_status(), ("일부 미확인", None))
+        self.assertNotIn("DShot", self.panel.channel_caption()[0])
+        w = self.peer.mav
+        raw = [1000, 1314, 1678, 2000]
+        self.s.ingest(w.send(w.tx.servo_output_raw_encode(42, 0, *raw, 0, 0, 0, 0)))
+        self.assertNotIn("DShot", self.panel.channel_caption()[0])
+        self.send_param("MOT_PWM_TYPE", 6)
+        self.assertTrue(self.f.profile_status()[1])
+        self.assertIn("µs", self.panel.channel_caption()[0])
+        self.assertEqual([self.s.get(f"out{i}") for i in range(1, 5)], raw)
+        for self.panel.tab in [0, 2, 3]:
+            self.assertFalse(self.panel.grab().isNull())

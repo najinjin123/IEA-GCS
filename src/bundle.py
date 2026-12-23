@@ -7,7 +7,7 @@ from airframe import iea_files
 
 STARTUP = r'''#!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""IEA GCS 0.5.0 · Windows / Python 3.13 · simulation only."""
+"""IEA GCS 0.7.0 · Windows / Python 3.13 · SITL controls and USB FC monitoring."""
 import os
 import sys
 import subprocess
@@ -16,13 +16,18 @@ from pathlib import Path
 
 
 def prepare():
-    if find_spec("PySide6") and find_spec("pymavlink"):
-        return
+    if find_spec("PySide6") and find_spec("pymavlink") and find_spec("serial"):
+        try:
+            if find_spec("serial.tools.list_ports"):
+                return
+        except (ImportError, AttributeError):
+            pass
     folder = Path(__file__).resolve().parent
     # The development workspace already has the tested virtual environment.
     local = folder.parent / ".venv" / "Lib" / "site-packages"
     if (folder.name == "IEA-GCS" and (folder.parent / "work" / "iea-build").is_dir()
-            and sys.version_info[:2]==(3,13) and (local/"PySide6").is_dir() and (local/"pymavlink").is_dir()):
+            and sys.version_info[:2]==(3,13) and (local/"PySide6").is_dir() and (local/"pymavlink").is_dir()
+            and (local/"serial"/"tools"/"list_ports.py").is_file()):
         sys.path.insert(0, str(local))
         return
     from tkinter import Tk, Label, messagebox
@@ -33,9 +38,10 @@ def prepare():
         raise SystemExit(1)
     env=folder / "_IEA_GCS_py313"
     target=env / "Lib" / "site-packages"
-    if not (target / "PySide6").exists() or not (target / "pymavlink").exists():
+    if (not (target / "PySide6").exists() or not (target / "pymavlink").exists()
+            or not (target / "serial"/"tools"/"list_ports.py").is_file()):
         if not messagebox.askyesno("IEA GCS  |  첫 실행",
-                "전용 폴더에 PySide6-Essentials와 pymavlink를 설치할까?\n"
+                "전용 폴더에 PySide6-Essentials, pymavlink, pyserial을 설치할까?\n"
                 "인터넷 연결이 필요해. 기본 Python 환경은 변경하지 않아.\n\n"+str(env)):
             raise SystemExit(0)
         root.title("IEA GCS  |  첫 실행")
@@ -46,7 +52,7 @@ def prepare():
         root.update()
         jobs=[[sys.executable,"-m","venv",str(env)],
               [str(env/"Scripts"/"python.exe"),"-m","pip","install","--disable-pip-version-check",
-               "PySide6-Essentials==6.12.1","pymavlink==2.4.50"]]
+               "PySide6-Essentials==6.12.1","pymavlink==2.4.50","pyserial==3.5"]]
         root.protocol("WM_DELETE_WINDOW",lambda: None)
         try:
             for i,args in enumerate(jobs):
@@ -71,10 +77,10 @@ if __name__=="__main__":
 here = Path(__file__).resolve().parent
 output = Path(sys.argv[1]) if len(sys.argv) > 1 else here / "IEA-GCS.pyw"
 chunks = [STARTUP]
-for name in ("airframe", "flight", "station", "drawing", "sitl_control", "app"):
+for name in ("airframe", "flight", "fc_serial", "station", "drawing", "sitl_control", "app"):
     source = (here / (name + ".py")).read_text(encoding="utf8")
     source = re.sub(r"(?ms)^from drawing import \(.*?^\)\n", "", source)
-    source = re.sub(r"(?m)^from (?:airframe|flight|station|sitl_control) import [^\n]+\n", "", source)
+    source = re.sub(r"(?m)^from (?:airframe|flight|fc_serial|station|sitl_control) import [^\n]+\n", "", source)
     chunks.append("# ==== " + name + ".py ====\n" + source)
 result = "\n\n".join(chunks)
 compile(result, str(output), "exec")

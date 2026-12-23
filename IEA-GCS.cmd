@@ -5,6 +5,7 @@ set "PYTHON=python.exe"
 if exist "%LocalAppData%\Programs\Python\Python313\python.exe" set "PYTHON=%LocalAppData%\Programs\Python\Python313\python.exe"
 set "OPTION="
 if /I "%~1"=="--check" set "OPTION=--check"
+if /I "%~1"=="--fc" set "OPTION=--fc"
 "%PYTHON%" "%~dp0IEA-GCS.pyw" %OPTION%
 if not errorlevel 1 exit /b 0
 echo Please check your Python 3.13 installation and the error above.

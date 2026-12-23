@@ -1,4 +1,4 @@
-"""IEA GCS desktop demo. Run python app.py after installing requirements."""
+"""IEA GCS desktop station. Use --fc for USB monitoring without SITL."""
 
 import ctypes
 import sys
@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from math import floor, hypot, log10
 from pathlib import Path
-from PySide6.QtWidgets import QApplication, QWidget, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QWidget, QFileDialog, QMessageBox, QMenu
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtCore import QTimer
 from drawing import (
@@ -35,10 +35,11 @@ from drawing import (
     Rect,
 )
 from station import Station
+from fc_serial import BAUD_RATES, com_ports
 from flight import clamp
 from sitl_control import install_flight
-from airframe import IEA_EXPECTED, IEA_PROP_IN, IEA_MASS_KG, IEA_MOTORS
-from math import isclose
+from airframe import IEA_EXPECTED, IEA_PROP_IN, IEA_MASS_KG, IEA_MOTORS, motor_protocol_name
+from airframe import IEA_TUNE, iea_matches
 
 K = Qt.Key
 KEYS = {
@@ -103,7 +104,12 @@ def pad_input():
 class Panel(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("IEA GCS 0.5.0  ·  ArduCopter SITL  /  키보드 비행 F5")
+        self.setWindowTitle("IEA GCS 0.7.0")
+        self.com_list = []
+        self.selected_com = None
+        self.baud = 115200
+        self.port_note = ""
+        self.show_gains = False
         self.setMinimumSize(880, 560)
         area = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1380, int(area.width() * 0.95)), min(880, int(area.height() * 0.92)))
@@ -179,6 +185,18 @@ class Panel(QWidget):
         self.advance(dt)
         self.update()
 
+    def update_title(self):
+        s = self.s
+        if s.usb:
+            label = "모의 수신  /  TEST" if s.usb.sample else "실물 FC  /  USB 모니터"
+        elif s.transport == "TCP":
+            label = "ArduCopter SITL  /  키보드 비행 F5"
+        else:
+            label = "내장 가상 FC" if s.fc else "UDP 텔레메트리"
+        title = "IEA GCS 0.7.0  ·  " + label
+        if self.windowTitle() != title:
+            self.setWindowTitle(title)
+
     def advance(self, dt):
         s = self.s
         if dt > 0.5:
@@ -197,6 +215,7 @@ class Panel(QWidget):
         else:
             s.inputs = (0, 0, 0, 0)
         s.step(dt)
+        self.update_title()
 
     def hit(self, pos):
         pt = (pos - self.offset) / self.scale
@@ -228,14 +247,94 @@ class Panel(QWidget):
         self.note = m
         self.note_until = time.monotonic() + 3
 
+    def may_clear_log(self):
+        s = self.s
+        if not s.history or not s.rx_count or (not s.usb and len(s.history) <= 15):
+            return True
+        return QMessageBox.question(
+            self, "기록 초기화", "현재 세션의 그래프와 경로, CSV 기록이 지워져. 계속할까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
+    def refresh_ports(self):
+        self.port_note = ""
+        try:
+            self.com_list = com_ports()
+        except (OSError, ValueError):
+            self.com_list = []
+            self.port_note = "포트 검색 실패 · 장치 관리자에서 COM 포트를 확인해 줘."
+        if self.selected_com not in self.com_list:
+            self.selected_com = self.com_list[0] if len(self.com_list) == 1 else None
+
+    def usb_action(self, action):
+        s = self.s
+        self.clear()
+        if action == "usb_select":
+            if not s.usb:
+                if not self.may_clear_log():
+                    return
+                s.select_usb()
+                self.zoom, self.pad, self.tab = 1, False, 3
+                self.refresh_ports()
+                if hasattr(self, "sim_window"):
+                    self.sim_window.redraw()
+        elif not s.usb:
+            return
+        elif action == "usb_stop":
+            s.disconnect_usb()
+            self.refresh_ports()
+        elif action == "usb_request":
+            if s.request_instruments():
+                self.notify("자세·위치·배터리·출력 채널 수신을 요청했어.")
+        elif not s.usb.active:
+            if action == "usb_scan":
+                self.refresh_ports()
+            elif action == "usb_port" and self.com_list:
+                menu = QMenu(self)
+                menu.setStyleSheet("QMenu{background:#172432;color:#eef5fa;border:1px solid #365063;"
+                                   "font:14px 'Malgun Gothic';padding:5px}QMenu::item{padding:9px 17px}"
+                                   "QMenu::item:selected{background:#22504f;color:#4de6cd}")
+                choices = {menu.addAction(f"{p.device}    {p.description[:48]}"): p for p in self.com_list}
+                origin = self.offset + Pt(703, 301) * self.scale
+                pick = menu.exec(self.mapToGlobal(origin.toPoint()))
+                if pick in choices:
+                    self.selected_com = choices[pick]
+                    self.port_note = ""
+                menu.deleteLater()
+            elif action.startswith("usb_baud_"):
+                self.baud = int(action.rsplit("_", 1)[1])
+            elif action in ("usb_start", "usb_sample"):
+                sample = action == "usb_sample"
+                if not sample and self.selected_com is None:
+                    return
+                if not self.may_clear_log():
+                    return
+                self.port_note = ""
+                try:
+                    s.connect_usb(self.selected_com, self.baud, sample=sample)
+                    self.zoom = 1
+                except ValueError:
+                    self.refresh_ports()
+                    self.port_note = "선택한 장치가 바뀌었어. 포트를 다시 선택해 줘."
+                except OSError:
+                    self.port_note = "포트 열기 실패 · 다른 GCS를 닫고 USB 연결과 권한을 확인해 줘."
+        self.last = time.monotonic()
+
     def action(self, a):
         s = self.s
+        if a.startswith("usb_"):
+            self.usb_action(a)
+            self.update()
+            return
         if a.startswith("key"):
             self.held = a[3:]
             return
         if a.startswith("tab"):
             self.clear()
             self.tab = int(a[-1])
+        elif a in ("profile_model", "profile_gains"):
+            self.show_gains = a == "profile_gains"
         elif a == "pause" and s.fc and not s.drop:
             self.clear()
             s.paused = not s.paused
@@ -260,18 +359,8 @@ class Panel(QWidget):
             if a != "reset" and (s.host, s.port) == (host, port):
                 return
             self.clear()
-            if len(s.history) > 15 and s.rx_count:
-                if (
-                    QMessageBox.question(
-                        self,
-                        "기록 초기화",
-                        "현재 세션의 그래프와 경로, CSV 기록이 지워져. 계속할까?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
-                    != QMessageBox.StandardButton.Yes
-                ):
-                    return
+            if not self.may_clear_log():
+                return
             try:
                 if a == "reset":
                     s.reset()
@@ -367,14 +456,17 @@ class Panel(QWidget):
                 d.box(x + 4, 65, 124, 3, 1, MINT)
             self.zones.append(("tab" + str(i), Rect(x, 0, 138, 66)))
         link = s.link
-        c = {"HOLD": ORANGE, "WAIT": ORANGE, "OK": MINT, "LOST": RED, "PAUSE": ORANGE}[link]
+        c = {"HOLD": ORANGE, "WAIT": ORANGE, "OK": MINT, "LOST": RED, "PAUSE": ORANGE, "OFF": MUT}[link]
         txt = {
             "HOLD": "차단 중",
             "WAIT": "수신 대기",
             "OK": "연결됨",
             "LOST": "연결 끊김",
             "PAUSE": "일시정지",
+            "OFF": "연결 안 됨",
         }[link]
+        if s.usb and s.usb.sample:
+            c, txt = VIOLET, "모의 수신" if s.usb.active else "모의 종료"
         d.box(985, 18, 192, 33, 16, fade(c, 17), fade(c, 53))
         d.circle(1004, 34, 4, c)
         d.txt(1016, 33, s.transport, 14, c, True)
@@ -387,7 +479,9 @@ class Panel(QWidget):
             d.txt(
                 170,
                 111,
-                "QUAD X    /    10 IN    /    4S"
+                "모의 수신  /  TEST" if s.usb and s.usb.sample
+                else "실물 FC  /  USB" if s.usb
+                else "QUAD X    /    10 IN    /    4S"
                 if s.fc
                 else "ARDUCOPTER   /   SITL"
                 if s.transport == "TCP"
@@ -403,7 +497,7 @@ class Panel(QWidget):
         elif self.tab == 2:
             d.txt(196, 110, "최근 기록    /    최대 18,000개 샘플", 14, MUT)
         else:
-            d.txt(170, 110, "데이터 소스 및 가상 기체 설정", 14, MUT)
+            d.txt(170, 110, "데이터 소스 및 기체 설정", 14, MUT)
         if s.fc and self.tab != 3:
             self.button(
                 "drop",
@@ -427,11 +521,20 @@ class Panel(QWidget):
                 icon="play" if s.paused else "pause",
                 enabled=not s.drop,
             )
+        elif s.usb:
+            u = s.usb
+            text = ("모의 데이터  ·  실제 장치 미사용" if u.sample else
+                    f"{u.port.device}   /   {u.baud} baud   ·   조종 잠금" if u.active else "실물 FC  ·  포트 닫힘")
+            d.txt(1160, 108, text, 14, VIOLET if u.sample else BLUE, True, "r")
+            if u.active:
+                self.button("usb_stop", 1184, 90, 132, 36, "모의 수신 종료" if u.sample else "연결 해제", alert=True)
+            else:
+                self.button("reset", 1184, 90, 132, 36, "기록 초기화", icon="reset", enabled=bool(s.history))
         elif not s.fc:
             hint = "SITL  /  F5" if s.transport == "TCP" else "모니터링"
             d.txt(1160, 108, f"{s.host}  /  {s.transport} {s.port}   ·   {hint}", 14, BLUE, True, "r")
             self.button("reset", 1184, 90, 132, 36, "기록 초기화", icon="reset")
-        if s.transport == "TCP" and self.tab in (0,1):
+        if (s.transport == "TCP" or (s.usb and s.link == "OK")) and self.tab in (0,1):
             name, coords, campus = s.site_readout()
             tint = MUT if campus is None else MINT if campus else ORANGE
             d.circle(450, 109, 3.5, tint)
@@ -443,13 +546,16 @@ class Panel(QWidget):
         d.txt(
             54,
             834,
-            "MAVLink 2   /   내부 시뮬레이션" if s.fc else f"MAVLink   /   {s.transport} {s.port}",
+            "MAVLink   /   모의 수신" if s.usb and s.usb.sample else "MAVLink   /   USB 시리얼"
+            if s.usb else "MAVLink 2   /   내부 시뮬레이션" if s.fc else f"MAVLink   /   {s.transport} {s.port}",
             13,
             MUT,
             True,
         )
         d.txt(321, 835, f"RX  {s.rx_count:,}   /   ERR  {s.bad_count:,}", 13, MUT, False, "l", True)
         note = "실제 기체로 명령을 보내지 않음" if s.fc else ("" if s.transport == "TCP" else "수신 전용")
+        if s.usb:
+            note = "비행 명령 차단   ·   F5 / WASD 비활성"
         if s.drop:
             note = "송수신 차단 중    /    마지막 명령 자동 해제"
         if time.monotonic() < self.note_until:
@@ -494,12 +600,15 @@ class Panel(QWidget):
                 "HOLD": "송수신 차단  ·  타임아웃 확인 중",
                 "WAIT": "MAVLink HEARTBEAT 수신 대기",
                 "LOST": "통신 두절  ·  데이터 표시 중지",
+                "OFF": "포트 닫힘  ·  4번 연결 설정에서 시작해 줘.",
             }.get(s.link, "자세 데이터 수신 대기")
             d.txt(419, 328, msg, 19, RED if s.link == "LOST" else MUT, True, "c")
             d.txt(
                 419,
                 363,
-                "오른쪽 위의 통신 복구 버튼을 눌러 줘."
+                (s.usb.error or ("4번 연결 설정에서 계기 데이터 요청을 눌러 줘."
+                                 if s.can_request_instruments() else "4번 연결 설정에서 수신 상태를 확인해 줘."))
+                if s.usb else "오른쪽 위의 통신 복구 버튼을 눌러 줘."
                 if s.drop
                 else (
                     s.reason or "Ubuntu의 SITL 창을 켜 두면 자동으로 연결돼."
@@ -541,6 +650,20 @@ class Panel(QWidget):
         self.graph(24, 573, 789, 225, "자세 변화", ("roll", "pitch"), ("Roll", "Pitch"), "°", 2.5, True)
         self.controls()
 
+    def channel_caption(self):
+        # MAVLink reports channel values in microseconds even when a digital
+        # protocol is selected. Never infer the protocol from those values.
+        if self.s.fc:
+            return "모의 출력  /  %", DIM
+        control = getattr(self.s, "flight_control", None)
+        if self.s.transport != "TCP" or not control or not control.valid():
+            return "MAVLink  /  µs", DIM
+        value = control.profile_params.get("MOT_PWM_TYPE")
+        if value is None:
+            return "설정 대기  /  µs", DIM
+        colour = MINT if value == IEA_EXPECTED["MOT_PWM_TYPE"] else ORANGE
+        return f"{motor_protocol_name(value)}  /  환산 µs", colour
+
     def power(self):
         s, d = self.s, self.d
         d.box(829, 391, 487, 166, 14, CARD, EDGE)
@@ -561,7 +684,8 @@ class Panel(QWidget):
         d.txt(851, 521, fmt(s.get("volts"), 2, " V"), 15, FG, True, "l", True)
         d.txt(1019, 521, fmt(s.get("amps"), 1, " A"), 15, FG, True, "r", True)
         d.txt(1067, 419, "모터 출력" if s.fc else "출력 채널", 15, FG, True)
-        d.txt(1294, 419, "PWM  /  µs" if not s.fc else "모의 출력  /  %", 12, DIM, True, "r")
+        caption, tint = self.channel_caption()
+        d.txt(1294, 419, caption, 12, tint, True, "r")
         for i in range(4):
             v = s.get(("m" if s.fc else "out") + str(i + 1))
             yy = 452 + 24 * i
@@ -586,7 +710,7 @@ class Panel(QWidget):
                 851,
                 647,
                 MODES.get(mode, "—" if mode is None else f"MODE {mode}")
-                if s.transport == "TCP"
+                if s.transport == "TCP" or (s.usb and s.ardu_quad)
                 else ("—" if mode is None else f"MODE {mode}"),
                 22,
                 FG,
@@ -763,7 +887,7 @@ class Panel(QWidget):
             480,
             638,
             318,
-            "모터 출력" if self.s.fc else "출력 채널 (µs)",
+            "모터 출력" if self.s.fc else "MAVLink 출력 채널 (µs)",
             ("m1", "m2", "m3", "m4") if self.s.fc else ("out1", "out2", "out3", "out4"),
             ("M1", "M2", "M3", "M4") if self.s.fc else ("CH1", "CH2", "CH3", "CH4"),
             "%" if self.s.fc else "",
@@ -852,13 +976,20 @@ class Panel(QWidget):
         colour = MINT if match else ORANGE if match is False else MUT
         self.title(701, 180, "IEA Quad X", "sliders")
         d.txt(1288, 180, f"{label}    {len(live)} / {len(IEA_EXPECTED)}", 16, colour, True, "r")
-        d.txt(705, 217, f"SunnySky X2216 III 880KV × 4    /    APC {IEA_PROP_IN}×4.7 가정    /    HRB 4S", 15, FG)
+        bad = {key for key, value in live.items() if not iea_matches(key, value)}
+        self.button("profile_model", 704, 201, 136, 32, "기체 사양", not self.show_gains,
+                    alert=bool(bad.difference(IEA_TUNE)))
+        self.button("profile_gains", 850, 201, 136, 32, "제어기 튜닝", self.show_gains,
+                    alert=bool(bad.intersection(IEA_TUNE)))
+        detail = "ArduCopter 4.7+   ·   읽기 전용" if self.show_gains else f"X2216 880KV × 4   /   {IEA_PROP_IN}×4.7   /   4S"
+        d.txt(1288, 217, detail, 14, MUT, True, "r")
         d.line(702, 240, 1292, 240)
         for x, text, align in [(705, "확인 항목", "l"), (1100, "목표값", "r"), (1288, "SITL 응답", "r")]:
             d.txt(x, 263, text, 14, MUT, True, align)
         rows = [
             ("FRAME_CLASS", "기체 종류", 1, ".0f", ""),
             ("FRAME_TYPE", "모터 배치", 1, ".0f", ""),
+            ("MOT_PWM_TYPE", "ESC 구동 방식 · MOT_PWM_TYPE", 1, ".0f", ""),
             ("SIM_FRM_MASS", "이륙 중량 · 배터리 포함", 1, ".3f", " kg"),
             ("SIM_FRM_DIAG_SZ", "모터 대각선 · 임시", 1000, ".0f", " mm"),
             ("SIM_FRM_DISCAREA", "프로펠러 총 원판 면적", 1, ".5f", " m²"),
@@ -872,8 +1003,26 @@ class Panel(QWidget):
             ("SIM_FRM_REF_AMP", "호버 전류 · 모터 합계 추정", 1, ".2f", " A"),
             ("SIM_FRM_HOVR_THR", "호버 추력 비율 · 추정", 100, ".2f", " %"),
         ]
+        if self.show_gains:
+            captions = {
+                "MOT_THST_HOVER": "호버 추력",
+                "MOT_BAT_VOLT_MIN": "보상 하한",
+                "MOT_BAT_VOLT_MAX": "보상 상한",
+                "PSC_D_ACC_P": "수직 가속도 P",
+                "PSC_D_ACC_I": "수직 가속도 I",
+            }
+            rows = []
+            for key in IEA_TUNE:
+                axis = "롤" if "_RLL_" in key else "피치"
+                caption = captions.get(key, f"{axis} 각속도 {key[-1]}")
+                scale, spec, unit = 1, ".5f", ""
+                if key == "MOT_THST_HOVER":
+                    scale, spec, unit = 100, ".2f", " %"
+                if key.startswith("MOT_BAT_"):
+                    spec, unit = ".1f", " V"
+                rows.append((key, f"{caption}  ·  {key}", scale, spec, unit))
         for i, (name, title, scale, fmt_spec, unit) in enumerate(rows):
-            y = 295 + i * 27
+            y = 295 + i * (34 if self.show_gains else 25)
             desired, actual = IEA_EXPECTED[name], live.get(name)
             def format_value(v):
                 if v is None:
@@ -882,26 +1031,102 @@ class Panel(QWidget):
                     return "1  Quad"
                 if name == "FRAME_TYPE" and v == 1:
                     return "1  X"
+                if name == "MOT_PWM_TYPE":
+                    return motor_protocol_name(v)
                 return format(v * scale, fmt_spec) + unit
-            tint = DIM if actual is None else MINT if isclose(actual, desired, rel_tol=1e-5) else ORANGE
+            tint = DIM if actual is None else MINT if iea_matches(name, actual) else ORANGE
             d.txt(705, y, title, 14, MUT)
             d.txt(1100, y, format_value(desired), 15, FG, True, "r", True)
             d.txt(1288, y, format_value(actual), 15, tint, True, "r", True)
         d.line(702, 671, 1292, 671)
         hover_gf = IEA_MASS_KG * 1000 / IEA_MOTORS
-        d.txt(705, 699, f"모터당 약 {hover_gf:g} gf 기준    ·    배터리와 모터 값은 시뮬레이션용이야.", 14, MUT)
+        note = ("호버 추력은 비행 중 학습돼. 초기값에서 ±1.5%p 이내면 일치로 표시해."
+                if self.show_gains else f"모터당 약 {hover_gf:g} gf 기준    ·    배터리와 모터 값은 시뮬레이션용이야.")
+        d.txt(705, 699, note, 14, MUT)
         hint = {
-            "사양 일치": "기체 설정을 확인했어. F5를 누르면 가상 비행 제어창이 열려.",
+            "사양 일치": "설정값을 확인했어. 3 m 이륙 안정성은 별도 비행 시험에서 확인해.",
             "설정 다름": "주황색 항목을 확인해. 착륙과 시동 해제 후 통합 실행기로 다시 시작해.",
             "일부 미확인": "응답이 없는 항목은 — 로 표시돼. SITL 버전에 따라 지원 항목이 달라.",
         }.get(label, "SITL이 연결되고 시동이 꺼져 있으면 기체 설정을 자동으로 읽어 와.")
         d.txt(705, 731, hint, 14, colour, True)
-        d.txt(705, 765, "IEA GCS   /   0.5.0     •     SITL ONLY", 13, DIM, True, "l", True)
+        d.txt(705, 765, "IEA GCS   /   0.7.0     •     SITL ONLY", 13, DIM, True, "l", True)
+
+    def usb_settings(self):
+        s, d = self.s, self.d
+        u = s.usb
+        active, sample = u.active, u.sample and u.active
+        self.title(703, 180, "실물 FC 연결", "sliders")
+        d.txt(1290, 180, "모의 수신 중" if sample else "USB   /   비행 명령 차단", 14,
+              VIOLET if sample else BLUE, True, "r")
+        d.line(701, 207, 1291, 207)
+        d.txt(704, 232, "Windows COM 포트", 14, MUT, True)
+        port = self.selected_com
+        if sample:
+            caption = "TEST    ·    가상 MAVLink 데이터"
+        elif port is not None:
+            desc = port.description
+            caption = port.device + "    ·    " + (desc[:25] + "…" if len(desc) > 25 else desc)
+        else:
+            caption = "연결할 포트를 선택해 줘" if self.com_list else "검색된 COM 포트 없음"
+        if not active and self.com_list:
+            caption += "     ▾"
+        self.button("usb_port", 703, 253, 435, 44, caption, active=active,
+                    enabled=bool(self.com_list) and not active)
+        self.button("usb_scan", 1149, 253, 142, 44, "다시 검색", enabled=not active, icon="reset")
+        d.txt(704, 327, "통신 속도  /  baud", 14, MUT, True)
+        for i, baud in enumerate(BAUD_RATES):
+            self.button(f"usb_baud_{baud}", 703 + i * 119, 348, 111, 37, str(baud),
+                        active=not sample and self.baud == baud, enabled=not active)
+        if active:
+            self.button("usb_stop", 703, 404, 280, 43, "모의 수신 종료" if sample else "USB 연결 해제", alert=True)
+            self.button("tab0", 995, 404, 296, 43, "비행 화면 보기   ·   1", primary=True)
+        else:
+            self.button("usb_start", 703, 404, 280, 43, "USB 연결", enabled=port is not None, primary=port is not None)
+            self.button("usb_sample", 995, 404, 296, 43, "FC 없이 모의 수신", primary=not self.com_list)
+        if self.port_note or u.error:
+            line, color = self.port_note or u.error, RED
+        elif sample:
+            line, color = "화면 점검용 데이터야. 실제 포트는 열지 않았어.", VIOLET
+        elif not active:
+            line, color = "FC를 데이터용 USB 케이블로 연결하고 포트를 다시 검색해 줘.", MUT
+        elif s.link != "OK":
+            line = ("포트 열림   ·   FC의 HEARTBEAT 수신 대기 중" if s.t < 5 else
+                    "신호 없음 · USB 케이블과 포트를 확인해 줘." if not u.received else
+                    "데이터 수신 중 · MAVLink 프로토콜과 통신 속도를 확인해 줘.")
+            color = ORANGE
+        elif s.get("armed"):
+            line, color = "ARMED   ·   시동이 켜져 있어. 계기 데이터 요청을 잠갔어.", RED
+        elif not s.ardu_quad:
+            line, color = "MAVLink 수신 중  ·  ArduPilot 쿼드콥터만 계기 요청을 지원해.", BLUE
+        else:
+            line, color = "FC 연결 확인  ·  계기가 비어 있으면 아래에서 데이터를 요청해 줘.", MINT
+        d.txt(704, 474, line, 14, color, True)
+        d.line(702, 500, 1292, 500)
+        d.txt(704, 534, "계기 수신 상태", 16, FG, True)
+        self.button("usb_request", 1101, 516, 190, 36, "계기 데이터 요청",
+                    enabled=s.can_request_instruments(), primary=s.can_request_instruments())
+        rate = sum(t > s.t-1 for t in s.attitude_times)
+        sat = s.get("satellites")
+        readings = [
+            ("수신량", f"{u.received:,} B"),
+            ("자세", f"{rate} Hz" if s.get("roll") is not None else "—"),
+            ("전압", fmt(s.get("volts"), 2, " V")),
+            ("GPS 위성", str(sat) if sat is not None else "—"),
+        ]
+        for i, (label, value) in enumerate(readings):
+            x = (704, 895, 1031, 1176)[i]
+            d.txt(x, 584, label, 13, MUT)
+            d.txt(x, 616, value, 18, FG, True, "l", True)
+        d.line(702, 648, 1292, 648)
+        d.txt(704, 682, "프로펠러를 분리하고 시동이 꺼진 상태에서 점검해 줘.", 14, ORANGE, True)
+        d.txt(704, 718, "기본은 수신 전용이야. 계기 데이터 요청을 누르면 전송 주기를 지정해.", 14, MUT)
+        d.txt(704, 757, "IEA GCS   /   0.7.0     •     USB MONITOR", 13, DIM, True, "l", True)
 
     def settings(self):
         d, s = self.d, self.s
         d.box(24, 146, 636, 652, 14, CARD, EDGE)
         self.title(46, 180, "데이터 소스", "signal")
+        self.button("usb_select", 48, 210, 588, 52, "실물 FC 연결   ·   USB / COM 포트", active=bool(s.usb))
         for i, (host, port, name) in enumerate(SOURCES):
             sub = (
                 "DEMO   /   내장 가상 기체"
@@ -909,7 +1134,7 @@ class Panel(QWidget):
                 else f"{'TCP' if port == 5762 else 'UDP'}   {host}:{port}"
             )
             xx = 48 + i % 2 * 300
-            yy = 213 + (i // 2) * 89
+            yy = 276 + (i // 2) * 77
             selected = (s.host, s.port) == (host, port)
             a = "source" + str(i)
             c = MINT if selected else FG
@@ -917,18 +1142,18 @@ class Panel(QWidget):
                 xx,
                 yy,
                 288,
-                77,
+                67,
                 10,
                 "#14302f" if selected else "#1c2b39" if self.hover == a else "#16212d",
                 "#307264" if selected else EDGE,
             )
-            d.circle(xx + 21, yy + 38, 8, None, c, 1.5)
+            d.circle(xx + 21, yy + 33, 8, None, c, 1.5)
             if selected:
-                d.circle(xx + 21, yy + 38, 4, c)
-            d.txt(xx + 41, yy + 24, name, 14, c, True)
-            d.txt(xx + 41, yy + 52, sub, 13, MUT)
-            self.zones.append((a, Rect(xx, yy, 288, 77)))
-        d.txt(49, 517, "수신 진단", 17, FG, True)
+                d.circle(xx + 21, yy + 33, 4, c)
+            d.txt(xx + 41, yy + 21, name, 14, c, True)
+            d.txt(xx + 41, yy + 46, sub, 13, MUT)
+            self.zones.append((a, Rect(xx, yy, 288, 67)))
+        d.txt(49, 535, "수신 진단", 17, FG, True)
         for i, (k, v) in enumerate(
             [
                 ("System ID / Component ID", f"{s.source[0]} / {s.source[1]}" if s.source else "—"),
@@ -937,7 +1162,7 @@ class Panel(QWidget):
                 ("디코딩 오류", str(s.bad_count)),
             ]
         ):
-            yy = 563 + 42 * i
+            yy = 576 + 41 * i
             d.txt(50, yy, k, 14, MUT)
             d.txt(627, yy, v, 16, FG, True, "r", True)
             d.line(49, yy + 20, 634, yy + 20)
@@ -945,6 +1170,9 @@ class Panel(QWidget):
             50, 758, "소스를 변경하면 세션이 초기화돼. 필요한 기록은 먼저 CSV로 저장해 줘.", 14, ORANGE
         )
         d.box(677, 146, 639, 652, 14, CARD, EDGE)
+        if s.usb:
+            self.usb_settings()
+            return
         if s.transport == "TCP":
             self.airframe_settings()
             return
@@ -1007,7 +1235,7 @@ class Panel(QWidget):
         ]
         for i, line in enumerate(lines):
             d.txt(704, 578 + i * 38, line, 14, MUT)
-        d.txt(704, 758, "IEA GCS   /   0.5.0     •     SIMULATION ONLY", 13, DIM, True, "l", True)
+        d.txt(704, 758, "IEA GCS   /   0.7.0     •     SIMULATION ONLY", 13, DIM, True, "l", True)
 
 
 def main():
@@ -1028,9 +1256,19 @@ def main():
                 return 2
         if panel.s.get("volts") is None or panel.s.bad_count:
             return 3
+        # Check the bundled serial parser and UI without touching any COM port.
+        panel.s.select_usb()
+        panel.s.connect_usb(sample=True)
+        panel.advance(.1)
+        panel.sim_window.redraw()
+        if (panel.s.transport != "TEST" or panel.s.link != "OK" or panel.s.get("volts") != 15.84
+                or panel.s.flight_control.valid() or panel.s.outbox or panel.grab().isNull()):
+            return 5
         panel.close()
         return 0
-    if "--demo" not in sys.argv:
+    if "--fc" in sys.argv:
+        panel.action("usb_select")
+    elif "--demo" not in sys.argv:
         panel.s.change_mode(5762)
     install_flight(panel)
     panel.show()

@@ -1,17 +1,95 @@
-# IEA GCS 0.5.0  ·  ArduCopter SITL
+# IEA GCS 0.7.0  ·  USB FC 모니터와 ArduCopter SITL
 
-노트북에서 WSL의 가상 쿼드콥터를 조종하고 비행 경로와 계측값을 기록해. 이 프로그램의 키보드 비행 기능은 로컬 ArduCopter SITL 전용이야. 실기체 FC나 ELRS를 연결할 필요 없어.
+**Connect-FC.cmd**는 Windows USB 모니터를 열어. **Start-IEA.cmd**는 WSL의 가상 쿼드콥터와 관제 화면을 함께 실행해. 실물 FC는 계측과 기록만 지원해. 실물 모드에서는 F5, 키보드 조종, 시동·이착륙 명령, 파라미터 변경이 모두 잠겨 있어.
+
+## 실물 FC를 USB로 확인하기
+
+### FC가 도착하기 전
+
+1. ZIP 전체를 풀고 **Connect-FC.cmd**를 실행해. WSL이나 SITL은 필요 없어. 기존 GCS에서는 **4 → 실물 FC 연결**로 들어갈 수 있어. 소스를 바꾸기 전에 필요한 기록은 CSV로 저장해.
+2. **FC 없이 모의 수신**을 선택하고 숫자 **1**을 눌러. 기울기, 전압과 출력 채널이 보이면 화면과 MAVLink 해석 기능이 작동하는 거야. 이때 표시되는 기체 ID 42, 전압 15.84 V 등은 프로그램이 만든 예시야. 실제 COM 포트를 열지 않아.
+3. 숫자 **3**으로 계기 그래프를 보고 **CSV 저장**으로 기록을 확인해. 모의 데이터는 화면과 CSV의 source 열에 **TEST**라고 표시돼. 오른쪽 위에서 **모의 수신 종료**를 누르면 돼.
+
+### FC가 도착하면
+
+1. **프로펠러를 모두 분리하고 비행 배터리를 분리해 둬.** 보드 설명서에서 USB 전원으로 FC를 구동할 수 있는지 확인해. MAVLink를 출력하는 펌웨어가 필요해. 펌웨어 설치나 교체는 GCS가 자동으로 하지 않아.
+2. 같은 포트를 사용 중인 프로그램을 닫아. 데이터 전송이 가능한 USB 케이블로 FC와 노트북을 직접 연결해. **다시 검색**을 눌러 새로 나타난 COM 포트를 선택해. 포트가 하나면 미리 선택되지만 **USB 연결**을 누를 때까지 포트를 열지 않아.
+3. 통신 속도는 기본 **115200 baud**로 시작해. 보드 설정이 다르면 해당 값을 사용해. 포트가 열리면 **수신 대기**, FC의 유효한 MAVLink HEARTBEAT가 들어오면 **USB 연결됨**이 표시돼. 포트를 열어도 신호가 없다면 케이블, 드라이버, 선택한 포트, FC 펌웨어와 MAVLink 출력 설정을 확인해.
+4. 숫자 **1**을 눌러 기체를 손으로 천천히 기울일 때 롤·피치가 따라오는지 확인해. 숫자 **4**에서 자세 수신률, 전압, GPS 위성 수와 디코딩 오류를 볼 수 있어. USB 전원만 연결한 상태에서는 배터리 전압이나 전류 등 일부 항목이 표시되지 않을 수 있어. 위치가 확정되지 않으면 GPS 좌표도 비워 둬.
+5. 연결됐는데 자세 계기가 비어 있다면 숫자 **4 → 계기 데이터 요청**을 한 번 눌러. 시동이 꺼진 ArduPilot 쿼드콥터에서 최근 HEARTBEAT를 확인한 경우만 활성화돼. 요청 후 실제 수신률을 확인해. 센서가 없거나 FC가 해당 메시지를 제공하지 않으면 계속 빈칸으로 남아.
+6. 결과를 **CSV 저장**으로 남긴 뒤 **연결 해제**를 눌러. USB 기록은 source 열에 **USB**로 표시돼. 케이블 오류 또는 마지막 HEARTBEAT로부터 3.2초 초과 시 포트를 닫고 실시간 계기를 비워. 이전 기록은 다시 연결하거나 소스를 바꾸기 전에 저장할 수 있어. 자동으로 다른 장치에 연결하지 않아.
+
+### USB 통신 범위
+
+기본 동작은 수신 전용이야. **계기 데이터 요청**을 누를 때만 현재 FC의 시스템·컴포넌트 ID로 MAVLink REQUEST_DATA_STREAM 5개를 보내. 요청 주파수는 자세(EXTRA1) 10 Hz, 위치(POSITION) 5 Hz, 시스템 상태(EXTENDED_STATUS)·배터리 등(EXTRA3)·출력 채널(RC_CHANNELS) 각각 2 Hz야. 이 요청은 해당 통신 링크의 메시지 전송 주기에 영향을 줘. 실제 전송 주기는 FC 설정과 부하에 따라 달라져.
+
+USB 모니터는 GCS HEARTBEAT를 전송하지 않아. 통신 두절 시 기체를 제어하는 용도로 사용하지 마. 이 버전은 FC에 직접 연결하는 단계까지 지원해. ELRS 송신 모듈 단독 구동, 무선 연결과 실기체 조종은 지원하지 않아. 포트 연결·해제와 오류 처리, MAVLink 해석과 조종 잠금은 모의 장치와 메모리 루프백에서 시험했어. 실제 보드·USB 드라이버 호환성은 별도 확인이 필요해.
 
 ## IEA Quad X 적용과 확인
 
 **Start-IEA.cmd**를 실행하면 새 SITL 세션에 IEA 기체 모델을 적용해. 이전 세션을 유지한 상태에서 다시 실행하면 기존 기체에 연결돼. 가상 기체를 착륙시키고 시동 해제를 확인한 뒤 필요한 기록을 저장해. 기존 SITL 터미널에서 Ctrl+C를 누르고 GCS를 닫은 다음 통합 실행기를 한 번만 실행해.
 
-GCS 메인 창에서 **4 → 연결 설정**을 열어. 시동이 꺼진 상태에서 로컬 SITL이 확인되면 MAVLink로 14개 설정을 읽어 목표값과 비교해. **사양 일치 14 / 14**는 이번 연결에서 14개 값이 모두 일치했다는 뜻이야. 숫자가 다르면 주황색으로 표시해. 일부 구버전은 SIM_FRM 항목을 제공하지 않아. 응답이 없는 항목은 — 로 남겨 두고 일치 판정을 보류해. 이 화면에서는 설정을 읽기만 해.
+GCS에서 **4 → 연결 설정**을 열어. 시동이 꺼진 로컬 SITL이 확인되면 **기체 사양** 15개와 **제어기 튜닝** 11개를 읽어. **사양 일치 26 / 26**은 읽은 설정값이 허용 범위에 들어왔다는 뜻이야. 호버 추력의 학습은 그대로 두고 표시할 때 초기값에서 ±1.5%p를 허용해. 차이가 큰 값은 주황색으로, 응답이 없는 항목은 — 로 표시해. 이 화면은 읽기 전용이야. 비행 안정성은 아래 시험으로 따로 확인해.
+
+### 3 m 이륙 비교 시험
+
+1. ZIP 전체를 풀고 **Test-IEA.cmd**를 실행해. Ubuntu-24.04에 이전에 빌드한 `~/ardupilot/build/sitl/bin/arducopter`와 pymavlink가 설치된 `~/venv-ardupilot`이 필요해. 시뮬레이터를 새로 빌드하거나 GCS를 따로 열 필요는 없어.
+2. 이전 기본 설정(baseline)과 새 설정(candidate)으로 각각 독립된 가상 기체를 시작해. 인하대 출발점과 1 kg 기체 모델은 같아. 각 프로세스의 소켓 소유권과 설정을 확인하고, GPS와 정상 시동 검사를 거친 다음 GUIDED에서 3 m 이륙을 요청해. 이륙 명령부터 시뮬레이션 시간으로 15초간 관찰하고 LAND로 착륙시켜. 높이가 4.5 m를 넘거나 롤 또는 피치가 25°를 넘으면 즉시 시험을 중단하고 착륙을 요청해.
+3. **Finished**가 표시되면 `test-results/<실행 시각>/summary.json`을 확인해. 각 설정에 대해 CSV와 시작 로그도 남겨. 창에 **CHECK**가 표시되면 먼저 `error`(실행·통신 문제)와 `failures`(시험 기준 미충족)를 구분해. `peak_before_land_m`은 착륙 요청 전 최고점, `peak_recorded_m`은 요청 이후까지 포함한 전체 최고점이야. `early_stop`이 참이면 15초 시험을 도중에 중단했어.
+
+| 항목 | 이번 시뮬레이션의 임시 합격 기준 |
+|---|---|
+| 고도 | 착륙 요청 전 최고 3.50 m 이하, 마지막 5초 내내 2.75~3.25 m |
+| 흔들림 | 마지막 5초 동안 롤·피치 각각의 RMS(실효값) 2° 이하 |
+| 모터 출력 | 마지막 5초에 4개 중 하나라도 1,150 µs 이하인 샘플이 10% 미만 |
+| 기록 및 착륙 | 관측 중 고도 표본 간격 0.3초 이하, 착륙 후 LAND 모드와 시동 해제, 상대 고도 ±0.5 m 이내 |
+
+출력은 MAVLink의 환산값이야. 1,150 µs는 이전 이상 기록에서 반복된 값이고 출력 하한 근처에 오래 머무는지 확인하기 위해 사용해. 위 기준은 이 프로젝트의 짧은 무입력 호버 시험에만 적용해. **PASS** 한 번으로 키보드 급조작이나 외란, 실기체의 안정성까지 판단할 수 없어. 비행 시험 중에는 일반 GCS에서 조종할 수 없어. 두 시험의 내부 로그와 설정은 WSL의 `~/.local/state/iea-gcs/tests` 아래에 따로 저장해.
+
+#### 2026년 12월 23일 시험 결과
+
+같은 ArduCopter SITL에서 각 설정으로 한 번씩 시험했어. 20 Hz로 기록했고, 이전 설정은 고도 제한을 넘어 3.9초에 LAND를 요청했어. 요청 뒤에도 3.6초간 더 상승했어. 새 설정은 15초에 LAND를 요청했고 두 기체 모두 착륙하고 시동을 해제했어.
+
+| 측정 항목 | 이전 설정 | 새 설정 |
+|---|---:|---:|
+| 착륙 요청 전 최고 고도 | 4.693 m | 3.143 m |
+| 전체 최고 고도 | 25.763 m | 3.143 m |
+| 처음 3.9초 동안 롤 / 피치 RMS | 0.445° / 0.346° | 0.103° / 0.089° |
+| 이륙 명령 후 10~15초 호버 고도 | 시험 조기 중단 | 2.997~2.999 m |
+| 3 m 이륙 시험 | CHECK | PASS |
+
+초기 자세는 두 기체가 모두 GUIDED였던 첫 78개 표본을 비교했어. 각도 RMS에는 의도한 기울기와 센서 오차도 포함돼. 고도는 시뮬레이터가 보낸 상대 고도야. [시험 그래프 보기](IEA-SITL-3m.png)
+
+### 새 제어기 설정의 근거
+
+ArduCopter 4.7 이상을 대상으로 한 **SITL 시험용 초기값**이야. 4.6 이하에서는 수직 가속도 제어 변수 이름과 배율이 달라. 비교 시험에서 필요한 변수가 없거나 실제 값이 다르면 해당 기체에 이륙 명령을 보내지 않아.
+
+| 제어 항목 | 시험 초기값 | 선정 근거 |
+|---|---|---|
+| 호버 추력 MOT_THST_HOVER | 0.117 | 아래 기체 모델의 호버 추력 비율에서 추정. 실제 학습값은 비행으로 확인 |
+| 전압 보상 범위 | 13.2~16.8 V | 4S 전압 기준. 배터리 경보나 비상 착륙 임계값과 별개 |
+| 수직 가속도 PSC_D_ACC_P, I | 0.0117, 0.0234 | 초기 호버 추력 추정치의 0.1배, 0.2배 |
+| 롤·피치 각속도 P, I, D | 0.03375, 0.03375, 0.00090 | 진동에 대한 시험 후보로 기준값 0.135, 0.135, 0.0036을 두 번씩 절반으로 줄였어 |
+
+이전 설정은 새로 시작한 0.5.1 모델의 기본값을 재현해. 과거의 학습값과 조종 입력까지 재생하지는 않아. 여러 값을 함께 바꿔서 두 설정의 결과를 비교하므로, 개선되더라도 원인을 한 변수로 단정할 수 없어.
+
+### DShot600 확인
+
+1. 새 버전의 전체 폴더에서 **Start-IEA.cmd**로 새 SITL 세션을 시작해. GCS 단독 실행이나 기존 SITL에 재접속하는 경우에는 기체 설정이 바뀌지 않아.
+2. GCS의 **4 → 연결 설정 → ESC 구동 방식**에서 **SITL 응답**이 **DShot600**인지 확인해. 목표값만 표시되면 아직 확인 전이야. MAVProxy 명령창에서 `param show MOT_PWM_TYPE`을 입력해도 돼. DShot600의 설정값은 `6`이야.
+3. 응답이 PWM이면 이전 SITL 세션이 실행 중인지, 새 버전의 통합 실행기를 사용했는지 확인해. 설정 변경은 시뮬레이터를 다시 시작해야 반영돼. 이전 설정과 로그는 별도 폴더에 유지돼.
+
+GCS는 MAVLink로 비행 명령을 보내고, ArduCopter가 모터 출력을 계산해. DShot은 FC에서 ESC로 보내는 디지털 제어 신호의 규격이야. 이번 버전은 SITL 시작 파일 `sitl/iea.parm`에 `MOT_PWM_TYPE 6`을 지정해. DShot600은 600 kbit/s를 뜻해. 양방향 DShot이나 ESC RPM 피드백은 설정하지 않았어.
+
+이 확인은 시뮬레이터의 파라미터를 대상으로 해. 실제 FC 출력 핀의 파형과 ESC 동작은 검증할 수 없어. 실기체에서는 FC의 해당 출력과 ESC가 DShot600을 지원하는지 별도로 확인해야 해. 이 프로젝트의 시뮬레이션 설정 파일은 실기체에 올리지 마.
+
+### 기체 모델
 
 | 항목 | 모델에 적용한 값 | 근거 |
 |---|---|---|
 | 배터리 포함 이륙 중량 | 1.000 kg | 시뮬레이션 목표 중량 |
 | 대칭 Quad X | 모터 간 대각선 400 mm | 설계 확정 전 임시값 |
+| ESC 제어 프로토콜 | DShot600 | SITL 기본값, MOT_PWM_TYPE = 6 |
 | 모터 | SunnySky X2216 III 880KV 4개 | 구입 사양, 제조사 시험표로 호버 동작 근사 |
 | 프로펠러 | 지름 10인치, 원판 면적 합계 0.202683 m² | 피치는 APC 10×4.7로 가정 |
 | HRB 4S LiPo | 공칭 14.8 V, 시작 16.8 V, 4,000 mAh | 모델에는 4 Ah, FC에는 4,000 mAh로 입력 |
@@ -20,7 +98,7 @@ GCS 메인 창에서 **4 → 연결 설정**을 열어. 시동이 꺼진 상태�
 
 SITL은 모터 KV를 직접 입력받지 않아. 전압의 제곱에 비례하는 정지 추력 근사와 시험표의 단시간 최대 추력 1,650 gf를 이용해 완충 상태의 호버 추력 비율을 (250 / 1,650) × (14.8 / 16.8)² ≈ 0.1176으로 잡았어. 이 값은 시뮬레이터 내부의 추력 비율이야. 조종기 스로틀이나 실제 FC의 MOT_THST_HOVER 값으로 사용하면 안 돼.
 
-항력, 배터리 내부 저항, 관성 등 미측정 항목은 ArduPilot의 기본 모델과 자동 계산을 사용해. PID, 안전 검사, 실기체 설정, ELRS 설정은 변경하지 않아. 이 모델로 실기체 비행시간이나 안정성을 보증할 수 없어.
+항력, 배터리 내부 저항, 관성 등 미측정 항목은 ArduPilot의 기본 모델과 자동 계산을 사용해. 제어기 변경은 가상 기체에만 적용해. 안전 검사, 실기체 설정, ELRS 설정은 유지해. 이 모델로 실기체 비행시간이나 안정성을 보증할 수 없어.
 
 실행기는 `sitl/iea-x.json`과 `sitl/iea.parm`을 검사하고 WSL의 `~/.local/state/iea-gcs/quad-x-<설정별 식별값>` 안에서 SITL을 실행해. 기존 시뮬레이터와 별도로 설정과 로그를 저장하고, 같은 사양으로 재시작하면 해당 폴더를 다시 사용해. 기존 EEPROM을 지우지 않아. **IEA-GCS.pyw**만 열면 GCS만 실행돼.
 
@@ -34,16 +112,18 @@ SITL은 모터 KV를 직접 입력받지 않아. 전압의 제곱에 비례하�
 
 ## 바로 시작하기
 
-ZIP을 새 폴더에 전부 풀어. 기존 프로젝트에 덮어쓸 필요 없어. Windows용 Python 3.13 x64가 필요해. 패키지가 없으면 첫 실행 때 설치 여부를 물어봐. 동의하면 실행 파일 옆 전용 폴더에 PySide6-Essentials와 pymavlink를 설치해.
+ZIP을 새 폴더에 전부 풀어. 기존 프로젝트에 덮어쓸 필요 없어. Windows용 Python 3.13 x64가 필요해. 패키지가 없으면 첫 실행 때 설치 여부를 물어봐. 동의하면 실행 파일 옆 전용 폴더에 PySide6-Essentials, pymavlink, pyserial을 설치해.
 
 | 현재 상태 | 실행할 파일 |
 |---|---|
+| FC 없이 모의 수신 또는 실물 FC USB 모니터 | **Connect-FC.cmd** |
+| 두 설정의 3 m 이륙 비교 시험 | **Test-IEA.cmd** |
 | 전에 설치한 WSL Ubuntu 24.04의 SITL과 GCS를 함께 시작 | **Start-IEA.cmd** |
 | SITL은 이미 실행 중이고 GCS만 새로 시작 | **IEA-GCS.cmd** |
 
 GCS 창은 한 개만 열어 둬. 이전 버전이 실행 중이면 그쪽에서 먼저 착륙과 시동 해제를 확인해. 필요한 기록을 CSV로 저장하고 이전 GCS를 닫은 뒤 새 폴더에서 실행해. 함께 시작한 터미널은 비행 중에 계속 열어 둬.
 
-### 첫 비행
+### SITL 첫 비행
 
 1. **TCP 연결됨**이 뜨면 **F5**를 눌러. **SITL 확인됨**과 지상 상태가 표시될 때까지 기다려.
 2. **GUIDED 전환**을 누르고 **GUIDED / DISARMED**가 뜨면 **시동**을 눌러. 5초 안에 **시동 확인**을 한 번 더 눌러. 이미 GUIDED라면 모드 전환은 건너뛰어.
@@ -96,9 +176,9 @@ MAVProxy는 기존 TCP 5760을 계속 사용해. IEA GCS는 로컬 TCP 127.0.0.1
 | 1 · 비행 화면 | 기체 자세, 상대 고도, 속도, 배터리, 출력 채널, 비행 모드 |
 | 2 · 비행 경로 | 로컬 원점에서 동쪽과 북쪽으로 이동한 거리(m) |
 | 3 · 텔레메트리 | 시간에 따른 계측값과 수신 상태 |
-| 4 · 연결 설정 | 데이터 소스 선택, 수신 메시지 수와 오류, 가상 기체 설정 |
+| 4 · 연결 설정 | USB 포트와 통신 속도, 수신 진단, 시뮬레이터 선택과 설정 |
 
-SITL에서 배터리 전압과 출력은 시뮬레이터가 보고한 값이야. 프로젝트에서 사용할 4S 배터리의 측정값으로 해석하면 안 돼. CH1~CH4는 출력 펄스 폭(μs)이야. 해당 값만으로 모터 회전수나 추력을 알 수 없어.
+SITL에서 배터리 전압과 출력은 시뮬레이터가 보고한 값이야. CH1~CH4와 CSV의 OUT1_us~OUT4_us는 MAVLink의 SERVO_OUTPUT_RAW 값이야. DShot을 선택해도 이 값은 µs 단위로 표시돼. 이 숫자에서 실제 DShot 비트 폭, 모터 RPM이나 추력을 읽어낼 수 없어.
 
 ## 내장 가상 FC로 키보드 연습하기
 
@@ -128,7 +208,7 @@ TCP에서 ArduPilot 쿼드콥터의 유효한 HEARTBEAT를 받으면 MAV_CMD_SET
 | GLOBAL_POSITION_INT | 5 Hz | 로컬 위치가 끊기면 홈 기준 상대 고도와 속도 사용 |
 | SYS_STATUS | 2 Hz | 배터리 전압, 전류, 잔량 |
 | BATTERY_STATUS | 2 Hz | 배터리 ID 0의 유효 전압 합, 전류, 잔량 |
-| SERVO_OUTPUT_RAW | 5 Hz | 포트 0의 출력 채널 1~4를 μs로 표시 |
+| SERVO_OUTPUT_RAW | 5 Hz | 포트 0의 출력 채널 1~4를 MAVLink 환산값(µs)으로 표시 |
 
 제어 창은 추가로 SIMSTATE와 EXTENDED_SYS_STATE를 요청하고 SIM_SPEEDUP 값을 읽어. 127.0.0.1의 TCP 5762에서 기체·장치 ID 1/1인 ArduCopter 쿼드의 시뮬레이터 표시가 확인돼야 제어가 가능해. 조종 입력은 SET_POSITION_TARGET_LOCAL_NED로 기체 기준 속도와 회전율을 전송해. 이 검사는 우발적 연결을 줄이기 위한 장치야. 실기체 데이터를 같은 포트에 전달하지 마.
 
@@ -148,16 +228,27 @@ python -m venv .venv
 
 - 실측 질량과 프레임 치수가 확정되면 src/airframe.py의 IEA_MASS_KG와 IEA_DIAGONAL_M을 수정하고 위의 bundle.py와 테스트를 다시 실행해. 모델 파일과 GCS의 목표값이 같이 바뀌어. 테스트의 설계 기준과 이 문서의 수치도 새 사양과 대조해.
 - app.py와 drawing.py가 화면과 입력을 처리해.
-- station.py가 TCP 연결과 재접속, UDP 수신, MAVLink 데이터 해석과 기록을 처리해.
+- station.py가 데이터 소스 전환, TCP 연결과 재접속, UDP 수신, MAVLink 데이터 해석과 기록을 처리해.
+- fc_serial.py가 Windows COM 포트 검색과 수신, 계기 요청과 모의 데이터 생성을 담당해. tests/test_usb.py에서 포트 오류, 시뮬레이터 분리, 모의 수신, MAVLink 요청 범위를 검사해.
 - sitl_control.py가 SITL 확인, 이착륙, 키보드 제어와 정지 처리를 담당해.
 - tests/test_keyboard.py는 가상 통신 상대와 Qt 키 이벤트로 조작과 연결 단절을 확인해.
+- sitl/compare.py는 WSL 비교 시험을 실행해. tests/test_compare.py는 합성 MAVLink 응답으로 시험 절차와 중단 조건을 확인해.
 - flight.py가 내장 가상 FC와 MAVLink 인코딩을 담당해.
 - tests/test_vector.py에서 통신, 기록, 화면을 검사해. 실제 무선 구간과 실기체 비행은 검증 범위에 포함되지 않아.
 
 ## 참고 문서
 
+- [ArduPilot과 Windows 연결](https://ardupilot.org/planner/docs/mission-planner-connect.html)
+- [MAVLink HEARTBEAT](https://mavlink.io/en/services/heartbeat.html)
+- [pySerial 직렬 포트](https://pyserial.readthedocs.io/en/latest/pyserial_api.html)
+
+- [ArduCopter 초기 튜닝과 호버 안정성 확인](https://ardupilot.org/copter/docs/initial-tuning-flight.html)
+- [ArduCopter 튜닝 준비와 배터리 전압 보상](https://ardupilot.org/copter/docs/setting-up-for-tuning.html)
 - [인하대학교 인천캠퍼스 좌표](https://mapcarta.com/W472447787)
 - [ArduPilot 시뮬레이터 시작 옵션](https://github.com/ArduPilot/ardupilot/blob/master/Tools/autotest/sim_vehicle.py)
+- [ArduPilot DShot 설정과 호환성](https://ardupilot.org/copter/docs/common-dshot-escs.html)
+- [ArduCopter MOT_PWM_TYPE 설정값](https://ardupilot.org/copter/docs/parameters.html#mot-pwm-type-output-pwm-type)
+- [MAVLink SERVO_OUTPUT_RAW 단위](https://mavlink.io/en/messages/common.html#SERVO_OUTPUT_RAW)
 - [SunnySky X2216 III 880KV 시험표](https://en.rcsunnysky.com/x-fixedwingseries/44.html)
 - [ArduPilot 기체 모델](https://github.com/ArduPilot/ardupilot/blob/master/libraries/SITL/SIM_Frame.cpp)
 - [ArduPilot 모터 모델](https://github.com/ArduPilot/ardupilot/blob/master/libraries/SITL/SIM_Motor.cpp)

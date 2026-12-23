@@ -1,4 +1,4 @@
-"""Telemetry receiver, bounded logs and the two strictly separated transports."""
+"""Telemetry receiver and bounded logs. Only the local TCP simulator can fly."""
 
 from collections import deque
 import csv
@@ -7,6 +7,7 @@ import socket
 import select
 
 from flight import Wire, VirtualFC, clamp, mav
+from fc_serial import UsbReceiver
 
 # WGS84 campus reference, for matching a fresh SITL position only.
 INHA_LAT, INHA_LON = 37.44941, 126.65343
@@ -71,6 +72,7 @@ class Station:
         self.port = 0
         self.udp = None
         self.tcp = None
+        self.usb = None
         self.host = "127.0.0.1"
         self.tilt = 18
         self.response = 0.26
@@ -78,8 +80,15 @@ class Station:
 
     def reset(self):
         self.wire = Wire(254, 190)
-        self.fc = VirtualFC() if not self.port else None
+        self.fc = VirtualFC() if self.transport == "DEMO" else None
         self._close_tcp()
+        if self.usb:
+            self.usb.received = 0
+            if self.usb.sample and self.usb.active:
+                self.usb.close()
+                self.usb.simulate()
+        self.last_instrument_request = -100
+        self.ardu_quad = False
         self.reason = ""
         self.retry_at = 0
         self.attitude_times = deque(maxlen=120)
@@ -102,7 +111,74 @@ class Station:
 
     @property
     def transport(self):
+        if self.usb:
+            return "TEST" if self.usb.sample else "USB"
         return "TCP" if self.port == 5762 else "UDP" if self.port else "DEMO"
+
+    def select_usb(self):
+        if self.usb:
+            return
+        self.close()
+        self.port, self.host, self.usb = None, "", UsbReceiver()
+        self.reset()
+
+    def connect_usb(self, port=None, baud=115200, *, sample=False):
+        if not self.usb or self.usb.active:
+            return False
+        # A failed open must not erase the previous recording.
+        if sample:
+            self.usb.simulate()
+        else:
+            self.usb.start(port, baud)
+        self.reset()
+        return True
+
+    def disconnect_usb(self, error=""):
+        if not self.usb:
+            return
+        was_active = self.usb.active
+        self.usb.error = error
+        self.usb.close()
+        self.source = self.beat = self.last_msg = None
+        self.ardu_quad = False
+        self.state.clear()
+        self.updated.clear()
+        self.attitude_times.clear()
+        self.wire = Wire(254, 190)
+        self.outbox.clear()
+        if was_active and self.history:
+            self.history.append(dict(t=self.t, link=self.link, **dict.fromkeys(FIELDS)))
+            if self.track and self.track[-1] is not None:
+                self.track.append(None)
+
+    def can_request_instruments(self):
+        return (self.transport == "USB" and self.usb.active and self.ardu_quad
+                and self.source is not None and self.get("armed") == 0
+                and self.t - self.beat < 1.6 and self.t - self.last_instrument_request >= 5)
+
+    def request_instruments(self):
+        if not self.can_request_instruments():
+            return False
+        try:
+            if self.usb.request_instruments(self.source):
+                self.last_instrument_request = self.t
+                return True
+        except (OSError, ValueError):
+            self.disconnect_usb("계기 요청 실패 · 케이블과 포트 상태를 확인해 줘.")
+        return False
+
+    def _usb_step(self):
+        if not self.usb.active:
+            return
+        try:
+            data = self.usb.read(self.t)
+        except (OSError, ValueError):
+            self.disconnect_usb("USB 읽기 실패 · 장치를 연결하고 포트를 다시 검색해 줘.")
+            return
+        if data:
+            self.ingest(data)
+        if self.beat is not None and self.t - self.beat > 3.2:
+            self.disconnect_usb("HEARTBEAT 시간 초과 · 포트를 확인한 뒤 다시 연결해 줘.")
 
     def change_mode(self, port=0, host="127.0.0.1"):
         if self.port == port and self.host == host:
@@ -120,6 +196,9 @@ class Station:
                 raise
         if self.udp:
             self.udp.close()
+        if self.usb:
+            self.usb.close()
+            self.usb = None
         self.udp, self.port, self.host = sock, port, host
         self.reset()
 
@@ -134,6 +213,8 @@ class Station:
         self.outbox = bytearray()
 
     def close(self):
+        if self.usb:
+            self.disconnect_usb()
         self._close_tcp()
         if self.udp is not None:
             self.udp.close()
@@ -186,6 +267,8 @@ class Station:
 
     def _subscribe(self, src):
         # Subscription only. Flight control lives in the verified local SITL path.
+        if self.transport != "TCP":
+            return
         for mid, us in RATES:
             command = self.wire.tx.command_long_encode(
                 *src, mav.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mid, us, 0, 0, 0, 0, 0
@@ -195,6 +278,8 @@ class Station:
 
     @property
     def link(self):
+        if self.usb and not self.usb.active:
+            return "LOST" if self.usb.error else "OFF"
         if self.transport == "TCP" and self.source is None and self.beat is not None:
             return "LOST"
         if self.beat is None:
@@ -210,7 +295,7 @@ class Station:
     def get(self, field):
         if self.link not in ("OK", "PAUSE"):
             return None
-        limit = 5.0 if field in ("volts", "amps", "pct") else 3.2 if field in ("mode", "armed") else 1.5
+        limit = 5.0 if field in ("volts", "amps", "pct") else 3.2 if field in ("mode", "armed", "fix", "satellites") else 1.5
         if self.t - self.updated.get(field, -100) > limit:
             return None
         return self.state.get(field)
@@ -223,6 +308,13 @@ class Station:
     def site_readout(self):
         """Never substitute the requested origin for the current MAVLink fix."""
         lat, lon = self.get("latitude"), self.get("longitude")
+        if self.usb:
+            fix = self.get("fix")
+            if fix is None or fix < 2:
+                return "GPS 미수신" if fix is None else "위치 미확정", "", None
+            if lat is None or lon is None:
+                return "좌표 대기", "", None
+            return "FC 추정 위치", f"{lat:.6f}°, {lon:.6f}°", None
         if self.transport != "TCP" or lat is None or lon is None:
             return "GPS 수신 대기", "", None
         east = (lon - INHA_LON) * 111320 * math.cos(math.radians(INHA_LAT))
@@ -233,12 +325,16 @@ class Station:
         return ("인하대학교" if near else "다른 위치"), coords, near
 
     def ingest(self, data):
+        if self.usb and not self.usb.active:
+            return
         for m in self.wire.read(data):
             kind = m.get_type()
             if kind == "BAD_DATA":
                 self.bad_count += 1
                 continue
             src = (m.get_srcSystem(), m.get_srcComponent())
+            if self.usb and (src[0] == 0 or src[1] != mav.MAV_COMP_ID_AUTOPILOT1):
+                continue
             if (
                 kind == "HEARTBEAT"
                 and m.autopilot != mav.MAV_AUTOPILOT_INVALID
@@ -255,6 +351,8 @@ class Station:
                     self.source = src
                 if src == self.source:
                     self.beat = self.t
+                    self.ardu_quad = (m.autopilot == mav.MAV_AUTOPILOT_ARDUPILOTMEGA
+                                      and m.type == mav.MAV_TYPE_QUADROTOR)
                     self.publish(
                         mode=m.custom_mode,
                         armed=int(bool(m.base_mode & mav.MAV_MODE_FLAG_SAFETY_ARMED)),
@@ -274,6 +372,8 @@ class Station:
                     pitch=math.degrees(m.pitch),
                     yaw=math.degrees(m.yaw) % 360,
                 )
+            elif kind == "GPS_RAW_INT":
+                self.publish(fix=m.fix_type, satellites=None if m.satellites_visible == 255 else m.satellites_visible)
             elif kind == "LOCAL_POSITION_NED":
                 self.alt_ref = "NED"
                 self.publish(east=m.y, north=m.x, alt=-m.z, speed=math.hypot(m.vx, m.vy), vz=-m.vz)
@@ -313,7 +413,7 @@ class Station:
             self.inputs = (0, 0, 0, 0)
 
     def step(self, dt):
-        if dt <= 0 or self.paused:
+        if dt <= 0 or self.paused or (self.usb and not self.usb.active):
             return
         self.t += dt
         if self.fc:
@@ -328,6 +428,10 @@ class Station:
             self.fc.advance(min(0.08, dt), self.tilt, self.response)
             if due and not self.drop:
                 self.ingest(self.fc.frames())
+        elif self.usb:
+            self._usb_step()
+            if not self.usb.active:
+                return
         elif self.transport == "TCP":
             self._tcp_step()
         else:
