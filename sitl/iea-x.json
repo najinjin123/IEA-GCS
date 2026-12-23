@@ -1,0 +1,12 @@
+{
+  "mass": 1.0,
+  "diagonal_size": 0.4,
+  "num_motors": 4,
+  "disc_area": 0.20268299,
+  "refVoltage": 14.8,
+  "refCurrent": 7.2,
+  "refAlt": 20,
+  "maxVoltage": 16.8,
+  "battCapacityAh": 4.0,
+  "hoverThrOut": 0.1175874
+}
