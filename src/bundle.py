@@ -7,7 +7,7 @@ from airframe import iea_files
 
 STARTUP = r'''#!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""IEA GCS 0.7.1 · Windows / Python 3.13 · GPS map, SITL controls and USB FC monitoring."""
+"""IEA GCS 0.9.0 · Windows / Python 3.13 · GPS map, SITL controls, USB FC and ELRS diagnostics."""
 import os
 import sys
 import subprocess
@@ -77,10 +77,11 @@ if __name__=="__main__":
 here = Path(__file__).resolve().parent
 output = Path(sys.argv[1]) if len(sys.argv) > 1 else here / "IEA-GCS.pyw"
 chunks = [STARTUP]
-for name in ("airframe", "flight", "fc_serial", "station", "drawing", "gps_map", "sitl_control", "app"):
+for name in ("airframe", "flight", "fc_serial", "elrs", "station", "drawing", "gps_map",
+             "sitl_control", "rp3", "rp3_ui", "app"):
     source = (here / (name + ".py")).read_text(encoding="utf8")
     source = re.sub(r"(?ms)^from drawing import \(.*?^\)\n", "", source)
-    source = re.sub(r"(?m)^from (?:airframe|flight|fc_serial|station|gps_map|sitl_control) import [^\n]+\n", "", source)
+    source = re.sub(r"(?m)^from (?:airframe|flight|fc_serial|elrs|station|drawing|gps_map|sitl_control|rp3|rp3_ui) import [^\n]+\n", "", source)
     chunks.append("# ==== " + name + ".py ====\n" + source)
 result = "\n\n".join(chunks)
 compile(result, str(output), "exec")

@@ -83,7 +83,7 @@ class MapTiles:
             return None
         z, x, y = key
         req = QNetworkRequest(QUrl(f"{TILE_HOST}/{z}/{x}/{y}.png"))
-        req.setRawHeader(b"User-Agent", b"IEA-GCS/0.7.1 (Windows; IEA Quad X ground station)")
+        req.setRawHeader(b"User-Agent", b"IEA-GCS/0.9.0 (Windows; IEA Quad X ground station)")
         req.setAttribute(QNetworkRequest.Attribute.CacheLoadControlAttribute,
                          QNetworkRequest.CacheLoadControl.PreferCache)
         req.setTransferTimeout(7500)

@@ -8,6 +8,7 @@ import select
 
 from flight import Wire, VirtualFC, clamp, mav, INHA_LAT, INHA_LON, demo_coordinates
 from fc_serial import UsbReceiver
+from elrs import ElrsReceiver, ELRS_BAUD, RADIO_COLUMNS
 
 FIELDS = (
     "roll",
@@ -84,6 +85,8 @@ class Station:
             if self.usb.sample and self.usb.active:
                 self.usb.close()
                 self.usb.simulate()
+            elif self.is_elrs:
+                self.usb.reset_monitor()
         self.last_instrument_request = -100
         self.ardu_quad = False
         self.reason = ""
@@ -110,25 +113,33 @@ class Station:
             self.ingest(self.fc.frames())
 
     @property
+    def is_elrs(self):
+        return isinstance(self.usb, ElrsReceiver)
+
+    @property
     def transport(self):
+        if self.is_elrs:
+            return "RFTEST" if self.usb.sample else "ELRS"
         if self.usb:
             return "TEST" if self.usb.sample else "USB"
         return "TCP" if self.port == 5762 else "UDP" if self.port else "DEMO"
 
-    def select_usb(self):
-        if self.usb:
+    def select_usb(self, *, elrs=False):
+        if self.usb and self.is_elrs == elrs:
             return
         self.close()
-        self.port, self.host, self.usb = None, "", UsbReceiver()
+        self.port, self.host, self.usb = None, "", ElrsReceiver() if elrs else UsbReceiver()
         self.reset()
 
-    def connect_usb(self, port=None, baud=115200, *, sample=False):
+    def connect_usb(self, port=None, baud=None, *, sample=False):
         if not self.usb or self.usb.active:
             return False
         # A failed open must not erase the previous recording.
         if sample:
             self.usb.simulate()
         else:
+            if baud is None:
+                baud = ELRS_BAUD if self.is_elrs else 115200
             self.usb.start(port, baud)
         self.reset()
         return True
@@ -148,7 +159,7 @@ class Station:
         self.wire = Wire(254, 190)
         self.outbox.clear()
         if was_active and self.history:
-            self.history.append(dict(t=self.t, link=self.link, **dict.fromkeys(FIELDS)))
+            self._log_row(dict.fromkeys(FIELDS))
             if self.track and self.track[-1] is not None:
                 self.track.append(None)
 
@@ -178,6 +189,20 @@ class Station:
             return
         if data:
             self.ingest(data)
+        if self.is_elrs:
+            # An ELRS module can legitimately run with no FC. Keep USB diagnostics
+            # alive but invalidate all stale FC data, including the map and axes.
+            if self.beat is not None and self.t - self.beat > 3.2:
+                self._gps_gap()
+                self.state.clear()
+                self.updated.clear()
+                self.attitude_times.clear()
+                self.ardu_quad = False
+            try:
+                self.usb.tick(self.t)
+            except (OSError, ValueError):
+                self.disconnect_usb("HEARTBEAT 전송 실패 · 포트를 닫았어. USB를 확인해 줘.")
+            return
         if self.beat is not None and self.t - self.beat > 3.2:
             self.disconnect_usb("HEARTBEAT 시간 초과 · 포트를 확인한 뒤 다시 연결해 줘.")
 
@@ -376,6 +401,8 @@ class Station:
                 self.bad_count += 1
                 continue
             src = (m.get_srcSystem(), m.get_srcComponent())
+            if self.is_elrs:
+                self.usb.observe(m, self.t)
             if self.usb and (src[0] == 0 or src[1] != mav.MAV_COMP_ID_AUTOPILOT1):
                 continue
             if (
@@ -496,7 +523,7 @@ class Station:
             self.next_log = self.t + 0.099
             self._log_position()
             s = {k: self.get(k) for k in FIELDS}
-            self.history.append(dict(t=self.t, link=self.link, **s))
+            self._log_row(s)
             if s["east"] is not None and s["north"] is not None:
                 point = (s["east"], s["north"])
                 if not self.track or self.track[-1] is None or math.dist(point, self.track[-1]) > 0.14:
@@ -504,10 +531,16 @@ class Station:
             elif self.track and self.track[-1] is not None:
                 self.track.append(None)
 
+    def _log_row(self, fields):
+        row = dict(t=self.t, link=self.link, **fields)
+        if self.is_elrs:
+            row["radio"] = self.usb.record(self.t, self.bad_count)
+        self.history.append(row)
+
     def export(self, path):
         with open(path, "w", newline="", encoding="utf-8-sig") as fp:
             wr = csv.writer(fp)
-            wr.writerow(COLUMNS)
+            wr.writerow(COLUMNS + (RADIO_COLUMNS if self.is_elrs else ()))
             for row in self.history:
                 wr.writerow(
                     [
@@ -515,5 +548,6 @@ class Station:
                         self.transport,
                         row["link"],
                         *(round(row[k], 5) if row[k] is not None else "" for k in FIELDS),
+                        *row.get("radio", ()),
                     ]
                 )

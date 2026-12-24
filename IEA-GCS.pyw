@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""IEA GCS 0.7.1 · Windows / Python 3.13 · GPS map, SITL controls and USB FC monitoring."""
+"""IEA GCS 0.9.0 · Windows / Python 3.13 · GPS map, SITL controls, USB FC and ELRS diagnostics."""
 import os
 import sys
 import subprocess
@@ -457,6 +457,106 @@ class SampleTelemetry:
         return bytes(frames)
 
 
+# ==== elrs.py ====
+"""Standalone ExpressLRS bench diagnostics. The only outbound frame is a GCS heartbeat."""
+
+
+ELRS_BAUD = 460800
+RADIO_COLUMNS = ("usb_rx_bytes", "rx_frames", "decode_errors", "gcs_hb_written",
+                 "gcs_hb_enabled", "radio_rssi_raw", "radio_remote_rssi_raw", "radio_tx_free_pct")
+
+
+class ElrsReceiver(UsbReceiver):
+    def __init__(self):
+        super().__init__()
+        self.baud = ELRS_BAUD
+        self.reset_monitor()
+
+    def reset_monitor(self):
+        self.sender = Wire(254, mav.MAV_COMP_ID_MISSIONPLANNER)
+        self.sending = False
+        self.next_heartbeat = 0.
+        self.sent = self.frames = 0
+        self.last_frame = self.last_radio = None
+        self.metrics = (None, None, None)
+
+    def start(self, port, baud):
+        if baud != ELRS_BAUD:
+            raise ValueError("ELRS USB는 460800 baud로 연결해 줘.")
+        super().start(port, baud)
+        self.reset_monitor()
+
+    def simulate(self):
+        if self.active:
+            raise ValueError("먼저 현재 연결을 해제해 줘.")
+        self._fixture = SampleRadio()
+        self.port, self.sample, self.error, self.received = None, True, "", 0
+        self.reset_monitor()
+
+    def close(self):
+        self.sending = False
+        self.last_frame = self.last_radio = None
+        super().close()
+
+    def request_instruments(self, target):
+        return False
+
+    def toggle_heartbeat(self):
+        if self._handle is None or self.sample:
+            return False
+        self.sending = not self.sending
+        return self.sending
+
+    def tick(self, now):
+        if not self.sending or self._handle is None or self.sample or now < self.next_heartbeat:
+            return
+        tx = self.sender.tx
+        packet = self.sender.send(tx.heartbeat_encode(
+            mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, mav.MAV_STATE_ACTIVE))
+        if self._handle.write(packet) != len(packet):
+            raise OSError("HEARTBEAT 일부만 전송됐어.")
+        self.sent += 1
+        self.next_heartbeat = now + 1.0
+
+    def observe(self, message, now):
+        # The module may echo the local GCS. Neither that nor a local radio report
+        # establishes that a receiver or flight controller exists at the far end.
+        kind = message.get_type()
+        if kind in ("BAD_DATA", "UNKNOWN") or kind.startswith("UNKNOWN_"):
+            return
+        if kind == "HEARTBEAT" and message.type == mav.MAV_TYPE_GCS:
+            return
+        self.frames += 1
+        self.last_frame = now
+        if kind in ("RADIO_STATUS", "RADIO"):
+            self.last_radio = now
+            self.metrics = (message.rssi if message.rssi < 255 else None,
+                            message.remrssi if message.remrssi < 255 else None,
+                            message.txbuf if message.txbuf <= 100 else None)
+
+    def values(self, now):
+        if self.last_radio is not None and now - self.last_radio <= 3.2:
+            return self.metrics
+        return None, None, None
+
+    def record(self, now, errors):
+        return (self.received, self.frames, errors, self.sent, int(self.sending), *self.values(now))
+
+
+class SampleRadio:
+    """A local radio reporting metrics without an FC or any serial hardware."""
+    def __init__(self):
+        self.sender = Wire(51, mav.MAV_COMP_ID_TELEMETRY_RADIO)
+        self.next_frame = 0.
+
+    def read(self, now):
+        if now < self.next_frame:
+            return b""
+        self.next_frame = now + .5
+        tx = self.sender.tx
+        return self.sender.send(tx.radio_status_encode(156, 142, 91, 52, 48, 0, 0))
+
+
 # ==== station.py ====
 """Telemetry receiver and bounded logs. Only the local TCP simulator can fly."""
 
@@ -542,6 +642,8 @@ class Station:
             if self.usb.sample and self.usb.active:
                 self.usb.close()
                 self.usb.simulate()
+            elif self.is_elrs:
+                self.usb.reset_monitor()
         self.last_instrument_request = -100
         self.ardu_quad = False
         self.reason = ""
@@ -568,25 +670,33 @@ class Station:
             self.ingest(self.fc.frames())
 
     @property
+    def is_elrs(self):
+        return isinstance(self.usb, ElrsReceiver)
+
+    @property
     def transport(self):
+        if self.is_elrs:
+            return "RFTEST" if self.usb.sample else "ELRS"
         if self.usb:
             return "TEST" if self.usb.sample else "USB"
         return "TCP" if self.port == 5762 else "UDP" if self.port else "DEMO"
 
-    def select_usb(self):
-        if self.usb:
+    def select_usb(self, *, elrs=False):
+        if self.usb and self.is_elrs == elrs:
             return
         self.close()
-        self.port, self.host, self.usb = None, "", UsbReceiver()
+        self.port, self.host, self.usb = None, "", ElrsReceiver() if elrs else UsbReceiver()
         self.reset()
 
-    def connect_usb(self, port=None, baud=115200, *, sample=False):
+    def connect_usb(self, port=None, baud=None, *, sample=False):
         if not self.usb or self.usb.active:
             return False
         # A failed open must not erase the previous recording.
         if sample:
             self.usb.simulate()
         else:
+            if baud is None:
+                baud = ELRS_BAUD if self.is_elrs else 115200
             self.usb.start(port, baud)
         self.reset()
         return True
@@ -606,7 +716,7 @@ class Station:
         self.wire = Wire(254, 190)
         self.outbox.clear()
         if was_active and self.history:
-            self.history.append(dict(t=self.t, link=self.link, **dict.fromkeys(FIELDS)))
+            self._log_row(dict.fromkeys(FIELDS))
             if self.track and self.track[-1] is not None:
                 self.track.append(None)
 
@@ -636,6 +746,20 @@ class Station:
             return
         if data:
             self.ingest(data)
+        if self.is_elrs:
+            # An ELRS module can legitimately run with no FC. Keep USB diagnostics
+            # alive but invalidate all stale FC data, including the map and axes.
+            if self.beat is not None and self.t - self.beat > 3.2:
+                self._gps_gap()
+                self.state.clear()
+                self.updated.clear()
+                self.attitude_times.clear()
+                self.ardu_quad = False
+            try:
+                self.usb.tick(self.t)
+            except (OSError, ValueError):
+                self.disconnect_usb("HEARTBEAT 전송 실패 · 포트를 닫았어. USB를 확인해 줘.")
+            return
         if self.beat is not None and self.t - self.beat > 3.2:
             self.disconnect_usb("HEARTBEAT 시간 초과 · 포트를 확인한 뒤 다시 연결해 줘.")
 
@@ -834,6 +958,8 @@ class Station:
                 self.bad_count += 1
                 continue
             src = (m.get_srcSystem(), m.get_srcComponent())
+            if self.is_elrs:
+                self.usb.observe(m, self.t)
             if self.usb and (src[0] == 0 or src[1] != mav.MAV_COMP_ID_AUTOPILOT1):
                 continue
             if (
@@ -954,7 +1080,7 @@ class Station:
             self.next_log = self.t + 0.099
             self._log_position()
             s = {k: self.get(k) for k in FIELDS}
-            self.history.append(dict(t=self.t, link=self.link, **s))
+            self._log_row(s)
             if s["east"] is not None and s["north"] is not None:
                 point = (s["east"], s["north"])
                 if not self.track or self.track[-1] is None or math.dist(point, self.track[-1]) > 0.14:
@@ -962,10 +1088,16 @@ class Station:
             elif self.track and self.track[-1] is not None:
                 self.track.append(None)
 
+    def _log_row(self, fields):
+        row = dict(t=self.t, link=self.link, **fields)
+        if self.is_elrs:
+            row["radio"] = self.usb.record(self.t, self.bad_count)
+        self.history.append(row)
+
     def export(self, path):
         with open(path, "w", newline="", encoding="utf-8-sig") as fp:
             wr = csv.writer(fp)
-            wr.writerow(COLUMNS)
+            wr.writerow(COLUMNS + (RADIO_COLUMNS if self.is_elrs else ()))
             for row in self.history:
                 wr.writerow(
                     [
@@ -973,6 +1105,7 @@ class Station:
                         self.transport,
                         row["link"],
                         *(round(row[k], 5) if row[k] is not None else "" for k in FIELDS),
+                        *row.get("radio", ()),
                     ]
                 )
 
@@ -1468,7 +1601,7 @@ class MapTiles:
             return None
         z, x, y = key
         req = QNetworkRequest(QUrl(f"{TILE_HOST}/{z}/{x}/{y}.png"))
-        req.setRawHeader(b"User-Agent", b"IEA-GCS/0.7.1 (Windows; IEA Quad X ground station)")
+        req.setRawHeader(b"User-Agent", b"IEA-GCS/0.9.0 (Windows; IEA Quad X ground station)")
         req.setAttribute(QNetworkRequest.Attribute.CacheLoadControlAttribute,
                          QNetworkRequest.CacheLoadControl.PreferCache)
         req.setTransferTimeout(7500)
@@ -2515,8 +2648,516 @@ def install_flight(panel):
 
 
 
+# ==== rp3.py ====
+"""Bounded, FC-free MAVLink checks. Only the Ranger side can transmit."""
+
+import csv
+import time
+from dataclasses import dataclass
+from secrets import randbits
+
+
+
+class ProbeTransmitter(ElrsReceiver):
+    """Separate from normal ELRS monitoring. No forwarding or control messages."""
+
+    def ping(self, stamp, seq):
+        tx = self.sender.tx
+        data = self.sender.send(tx.ping_encode(stamp, seq, 0, 0))
+        if self._handle.write(data) != len(data):
+            raise OSError("Incomplete PING")
+
+
+@dataclass
+class Probe:
+    stamp: int
+    seq: int
+    sent: float
+    seen: float | None = None
+
+    @property
+    def delay_ms(self):
+        return None if self.seen is None else round((self.seen - self.sent)*1000, 1)
+
+
+class Rp3Check:
+    """Use a fresh instance per trial. USB-only trials never claim RF reception."""
+
+    COUNT = 10
+    MODES = ("USB", "RP3", "DEMO")
+
+    def __init__(self, mode, tx_port=None, rx_port=None):
+        if mode not in self.MODES:
+            raise ValueError("시험 방식을 선택해 줘.")
+        if mode != "DEMO" and tx_port is None:
+            raise ValueError("송신기 포트를 선택해 줘.")
+        if mode == "RP3" and (rx_port is None or tx_port.device == rx_port.device):
+            raise ValueError("서로 다른 송신기와 수신기 포트가 필요해.")
+        self.mode = mode
+        self.tx_port = tx_port if mode != "DEMO" else None
+        self.rx_port = rx_port if mode == "RP3" else None
+        self.tx, self.rx = ProbeTransmitter(), UsbReceiver()
+        self.parser, self.local_parser = Wire(0, 0), Wire(0, 0)
+        self.status, self.detail = "READY", ""
+        self.rows = []
+        self.errors = self.duplicates = self.other = 0
+        self.base = randbits(32)
+        self.started = self.next_send = self.elapsed = 0.
+        self.last_tick = None
+        self.pending = b""
+        self.cutoff = None
+
+    @property
+    def running(self):
+        return self.status == "RUNNING"
+
+    @property
+    def count(self):
+        return sum(row.seen is not None for row in self.rows)
+
+    @property
+    def average_ms(self):
+        times = [row.delay_ms for row in self.rows if row.seen is not None]
+        return round(sum(times) / len(times), 1) if times else None
+
+    def start(self):
+        if self.status != "READY":
+            raise RuntimeError("Use a new trial")
+        opening = self.rx_port or self.tx_port
+        try:
+            if self.rx_port:
+                self.rx.start(self.rx_port, ELRS_BAUD)
+            if self.tx_port:
+                opening = self.tx_port
+                self.tx.start(self.tx_port, ELRS_BAUD)
+                self.tx.toggle_heartbeat()
+        except (ValueError, OSError):
+            self.stop("ERROR", f"{opening.device} 열기 실패 · 다른 앱을 닫고 포트를 다시 검색해 줘.")
+            return
+        self.started = time.monotonic()
+        self.last_tick = self.started
+        self.status = "RUNNING"
+        self.next_send = self.started
+
+    def stop(self, status="CANCELLED", detail=""):
+        if self.status not in ("READY", "RUNNING"):
+            return
+        self.status, self.detail = status, detail
+        self.tx.close()
+        self.rx.close()
+        self.pending = b""
+
+    @staticmethod
+    def _is_fc(m):
+        return (m.get_type() == "HEARTBEAT" and m.type != mav.MAV_TYPE_GCS and
+                m.autopilot != mav.MAV_AUTOPILOT_INVALID and
+                m.get_srcComponent() == mav.MAV_COMP_ID_AUTOPILOT1)
+
+    def _receive(self, data, now):
+        for m in self.parser.read(data):
+            if self._is_fc(m):
+                self.stop("ERROR", "FC 신호 감지 · FC 없이 시험할 때만 사용해 줘.")
+                return
+            if m.get_type() == "BAD_DATA":
+                self.errors += 1
+                continue
+            if (m.get_type() != "PING" or m.get_srcSystem() != self.tx.sender.tx.srcSystem or
+                    m.get_srcComponent() != self.tx.sender.tx.srcComponent or
+                    m.target_system != 0 or m.target_component != 0):
+                self.other += 1
+                continue
+            row = next((r for r in self.rows if r.seq == m.seq and r.stamp == m.time_usec), None)
+            if row is None:
+                self.other += 1
+            elif row.seen is not None:
+                self.duplicates += 1
+            else:
+                row.seen = now
+
+    def tick(self):
+        if not self.running:
+            return
+        now = time.monotonic()
+        self.elapsed = now - self.started
+        # Don't resume a physical test after sleep or a suspended GUI.
+        if now - self.last_tick > 2.5 or self.elapsed > 20:
+            self.stop("ERROR", "시간 초과 · 전송을 중지했어. 새 시험을 시작해 줘.")
+            return
+        self.last_tick = now
+        if self.cutoff is not None and now >= self.cutoff:
+            self.stop("DONE")
+            return
+        try:
+            if self.tx_port:
+                local = self.tx.read(now)
+                if any(self._is_fc(m) for m in self.local_parser.read(local)):
+                    self.stop("ERROR", "FC 신호 감지 · FC 없이 시험할 때만 사용해 줘.")
+                    return
+            if self.rx_port:
+                incoming = self.rx.read(now)
+                self._receive(incoming, now)
+            elif self.pending and now - self.rows[-1].sent >= .06:
+                self._receive(self.pending, now)
+                self.pending = b""
+        except (OSError, ValueError):
+            self.stop("ERROR", "USB 수신 오류 · 케이블과 포트를 확인해 줘.")
+            return
+        if not self.running or self.cutoff is not None or now < self.next_send:
+            return
+        self.next_send = now + 1.
+        try:
+            if self.tx_port:
+                self.tx.tick(now)
+            if self.mode == "USB":
+                self.rows.append(Probe(0, 0, now))
+            elif self.mode == "DEMO" or self.tx.sent > 2:
+                # Two setup heartbeats let a standalone transmitter start the link.
+                stamp = time.time_ns() // 1000
+                seq = (self.base + len(self.rows)) & 0xffffffff
+                if self.mode == "DEMO":
+                    wire = self.tx.sender
+                    self.pending = wire.send(wire.tx.ping_encode(stamp, seq, 0, 0))
+                else:
+                    self.tx.ping(stamp, seq)
+                self.rows.append(Probe(stamp, seq, now))
+        except (OSError, ValueError):
+            self.stop("ERROR", "송신기 USB 쓰기 실패 · 전송을 중지했어.")
+            return
+        if len(self.rows) == self.COUNT:
+            self.cutoff = now + (3 if self.mode == "RP3" else 1)
+
+    def export(self, path):
+        if self.running or not self.rows:
+            raise ValueError("결과가 없어.")
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            writer.writerow(("mode", "status", "tx_port", "rx_port", "number", "message",
+                             "ping_time_us", "ping_seq", "sent_s", "seen_s", "elapsed_ms",
+                             "result", "total_rx_bytes", "total_decode_errors", "total_duplicates"))
+            for i, row in enumerate(self.rows, 1):
+                usb = self.mode == "USB"
+                result = ("USB_ONLY" if usb else "RECEIVED" if row.seen is not None
+                          else "NOT_SEEN" if self.status == "DONE" else "INCOMPLETE")
+                writer.writerow((self.mode, self.status, self.tx_port.device if self.tx_port else "",
+                                 self.rx_port.device if self.rx_port else "", i, "HEARTBEAT" if usb else "PING",
+                                 "" if usb else row.stamp, "" if usb else row.seq,
+                                 round(row.sent-self.started, 4),
+                                 "" if row.seen is None else round(row.seen-self.started, 4), row.delay_ms,
+                                 result, self.rx.received if self.rx_port else "",
+                                 self.errors if not usb else "", self.duplicates if not usb else ""))
+
+
+# ==== rp3_ui.py ====
+"""Standalone and in-app bench window for the Ranger and RP3."""
+
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton
+from PySide6.QtWidgets import QFrame, QCheckBox, QFileDialog, QMessageBox, QSizePolicy
+
+
+
+class Rp3Dialog(QDialog):
+    def __init__(self, parent=None, *, demo=False):
+        super().__init__(parent)
+        self.setWindowTitle("IEA GCS 0.9.0  ·  ELRS 통신 시험")
+        self.setMinimumWidth(716)
+        self.resize(774, 571)
+        self.setStyleSheet("""
+            QDialog {background:#0a1018}
+            QWidget {color:#eef5fa;font:14px "Malgun Gothic"}
+            QPushButton,QComboBox {background:#162331;border:1px solid #314359;
+                border-radius:7px;min-height:36px;padding:0 12px;font-weight:bold}
+            QPushButton:hover,QComboBox:hover {background:#203446}
+            QPushButton:checked {background:#12322f;color:#4de6cd;border-color:#328678}
+            QPushButton#go {background:#4de6cd;color:#072820;border-color:#4de6cd}
+            QPushButton#cancel {background:#41252b;color:#ff948c;border-color:#693640}
+            QPushButton:disabled,QComboBox:disabled,QPushButton#go:disabled,QPushButton#cancel:disabled
+                {background:#111b26;color:#637589;border-color:#233141}
+            QComboBox QAbstractItemView {background:#1c2b3b;selection-background-color:#216057}
+            QFrame#results {background:#121c28;border:1px solid #29394c;border-radius:13px}
+            QCheckBox {font-size:13px;color:#ffc378;spacing:9px}
+            QCheckBox:disabled {color:#7c8ca4}
+        """)
+        self.mode = ""
+        self.trial = None
+        self.timer = QTimer(self)
+        self.timer.setInterval(25)
+        self.timer.timeout.connect(self._tick)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 21, 24, 21)
+        layout.setSpacing(12)
+
+        def line(box, spacing=10):
+            row = QHBoxLayout()
+            row.setSpacing(spacing)
+            box.addLayout(row)
+            return row
+
+        def label(box, text, size=13, tint=MUT, bold=False):
+            item = QLabel(text)
+            item.setStyleSheet(f"font-size:{size}px;color:{tint};font-weight:{700 if bold else 400}")
+            box.addWidget(item)
+            return item
+
+        def button(box, text, handler, stretch=0):
+            btn = QPushButton(text)
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.clicked.connect(handler)
+            box.addWidget(btn, stretch)
+            return btn
+
+        header = line(layout)
+        label(header, "IEA  /  ELRS", 14, MINT, True)
+        header.addStretch()
+        label(header, "460800 baud    ·    8N1    ·    조종 명령 차단", 12)
+        label(layout, "송신기와 수신기 통신 시험", 23, "#f3f7fb", True)
+        tabs = line(layout)
+        self.tabs = {}
+        for mode, text in zip(Rp3Check.MODES, ("송신기만", "RP3 도달 확인", "모의 시험")):
+            btn = button(tabs, text, lambda checked, choice=mode: self.choose(choice), 1)
+            btn.setCheckable(True)
+            self.tabs[mode] = btn
+
+        self.guide = label(layout, "")
+        self.guide.setWordWrap(True)
+        ports = line(layout)
+        self.boxes = []
+        for name in ("송신기  /  Ranger Micro", "수신기  /  USB-UART"):
+            group = QVBoxLayout()
+            group.setSpacing(6)
+            ports.addLayout(group, 1)
+            label(group, name, 12, MUT, True)
+            box = QComboBox()
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            box.setMinimumContentsLength(8)
+            box.currentIndexChanged.connect(self._update_ready)
+            group.addWidget(box)
+            self.boxes.append(box)
+        self.scan = button(ports, "다시 검색", self.refresh)
+        ports.setAlignment(self.scan, Qt.AlignmentFlag.AlignBottom)
+        self.confirm = QCheckBox("안테나와 전원을 확인했고 FC·모터·ESC는 연결하지 않았어.")
+        layout.addWidget(self.confirm)
+        self.confirm.toggled.connect(self._update_ready)
+
+        card = QFrame()
+        card.setObjectName("results")
+        layout.addWidget(card)
+        result = QVBoxLayout(card)
+        result.setContentsMargins(18, 15, 18, 15)
+        result.setSpacing(11)
+        top = line(result)
+        self.status = label(top, "", 16, MINT, True)
+        top.addStretch()
+        self.elapsed = label(top, "", 13)
+        cells = line(result, 6)
+        self.cells = []
+        for i in range(Rp3Check.COUNT):
+            cell = label(cells, f"{i+1:02d}")
+            cell.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cell.setFixedHeight(35)
+            self.cells.append(cell)
+        stats = line(result)
+        self.values = []
+        for _ in range(4):
+            col = QVBoxLayout()
+            stats.addLayout(col, 1)
+            self.values.append((label(col, "", 12), label(col, "—", 18, "#edf5ff", True)))
+        self.message = label(result, "")
+        self.message.setWordWrap(True)
+        self.message.setMinimumHeight(38)
+        layout.addStretch()
+        controls = line(layout)
+        self.save = button(controls, "CSV 저장", self.export)
+        controls.addStretch()
+        self.cancel = button(controls, "시험 중지", self.abort)
+        self.cancel.setObjectName("cancel")
+        self.go = button(controls, "시험 시작", self.begin)
+        self.go.setMinimumWidth(140)
+        self.go.setObjectName("go")
+        self.port_error = ""
+        if not demo:
+            self.refresh()
+        self.choose("DEMO" if demo else "USB")
+        self.finished.connect(lambda _: self.abort())
+
+    def refresh(self):
+        if self.trial and self.trial.running:
+            return
+        self.port_error = ""
+        try:
+            ports = com_ports()
+        except (OSError, ValueError):
+            ports = []
+            self.port_error = "포트 검색 실패 · 장치 관리자에서 포트 상태를 확인해 줘."
+        for box in self.boxes:
+            box.blockSignals(True)
+            box.clear()
+            box.addItem("포트 선택" if ports else "검색된 포트 없음", None)
+            for port in ports:
+                desc = port.description
+                box.addItem(f"{port.device}  ·  {desc[:22]}" + ("…" if len(desc) > 22 else ""), port)
+                box.setItemData(box.count()-1, desc, Qt.ItemDataRole.ToolTipRole)
+            box.blockSignals(False)
+        self.confirm.setChecked(False)
+        if self.mode:
+            self._update_ready()
+
+    def choose(self, mode):
+        if self.trial and self.trial.running:
+            return
+        for key, btn in self.tabs.items():
+            btn.setChecked(key == mode)
+        if self.mode == mode:
+            return
+        self.mode = mode
+        self.trial = None
+        if mode == "DEMO":
+            self.boxes[0].setCurrentIndex(0)
+        if mode != "RP3":
+            self.boxes[1].setCurrentIndex(0)
+        self.confirm.setChecked(False)
+        self.guide.setText({
+            "USB": "송신기에 HEARTBEAT를 1초 간격으로 10번 보내. 수신기 전원은 꺼 둬도 돼.",
+            "RP3": "전원을 끄고 RP3의 TX → 변환기 RX, GND → GND만 연결해. 별도 5V 전원을 사용해.",
+            "DEMO": "모의 데이터로 PING 10개를 확인해. USB 포트를 열거나 무선으로 송신하지 않아.",
+        }[mode])
+        self.go.setText({"USB": "10초 송신 시험", "RP3": "도달 시험 시작", "DEMO": "모의 시험 시작"}[mode])
+        self.confirm.setText("모의 시험은 실제 장치를 사용하지 않아." if mode == "DEMO" else
+                             "안테나와 전원을 확인했고 FC·모터·ESC는 연결하지 않았어.")
+        self._render()
+
+    def _update_ready(self):
+        busy = bool(self.trial and self.trial.running)
+        usb, rp3 = self.mode == "USB", self.mode == "RP3"
+        tx, rx = (box.currentData() for box in self.boxes)
+        for btn in self.tabs.values():
+            btn.setEnabled(not busy)
+        self.boxes[0].setEnabled(not busy and (usb or rp3))
+        self.boxes[1].setEnabled(not busy and rp3)
+        self.scan.setEnabled(not busy and (usb or rp3))
+        self.confirm.setEnabled(not busy and (usb or rp3))
+        problem = ""
+        if usb or rp3:
+            if self.port_error:
+                problem = self.port_error
+            elif rp3 and self.boxes[0].count() < 3:
+                problem = "RP3 쪽 별도 USB-UART 포트가 필요해. 송신기만 연결했다면 ‘송신기만’을 선택해 줘."
+            elif not tx or (rp3 and not rx):
+                problem = "연결된 장치의 COM 포트를 직접 선택해 줘."
+            elif rp3 and tx.device == rx.device:
+                problem = "같은 COM 포트는 두 번 사용할 수 없어."
+            elif not self.confirm.isChecked():
+                problem = "배선과 안테나를 확인한 뒤 위의 확인란을 체크해 줘."
+        self.go.setEnabled(not busy and not problem)
+        self.cancel.setEnabled(busy)
+        self.save.setEnabled(bool(self.trial and self.trial.rows and not busy))
+        if not self.trial:
+            self.message.setText(problem or "시작 버튼을 누르면 시험이 진행돼. 끝나면 전송을 자동으로 멈춰.")
+
+    def begin(self):
+        if not self.go.isEnabled() or (self.trial and self.trial.running):
+            return
+        try:
+            self.trial = Rp3Check(self.mode, *(b.currentData() for b in self.boxes))
+        except ValueError as exc:
+            self.message.setText(str(exc))
+            return
+        self.trial.start()
+        self.confirm.setChecked(False)
+        if self.trial.running:
+            self.timer.start()
+        self._render()
+
+    def _tick(self):
+        self.trial.tick()
+        if not self.trial.running:
+            self.timer.stop()
+        self._render()
+
+    def abort(self):
+        self.timer.stop()
+        if self.trial and self.trial.running:
+            self.trial.stop()
+            self._render()
+
+    def closeEvent(self, event):
+        self.abort()
+        super().closeEvent(event)
+
+    def _render(self):
+        t = self.trial
+        usb, demo = self.mode == "USB", self.mode == "DEMO"
+        tint = VIOLET if demo else BLUE if usb else MINT
+        rows = t.rows if t else []
+        sent = len(rows)
+        count = t.count if t else 0
+        avg = t.average_ms if t else None
+        heading, note = "시험 준비", ""
+        if t:
+            if t.running:
+                heading = ("신호 대기 중" if t.cutoff and not usb else
+                           "무선 연결 준비 중" if not sent and not demo and not usb else "시험 진행 중")
+                note = "번호가 있는 칸은 각 전송을 나타내. 파란색은 USB 쓰기 완료야." if usb else (
+                    "보라색은 모의 수신 완료야." if demo else "파란색은 전송, 민트색은 RP3 포트에서 확인한 PING이야.")
+            elif t.status != "DONE":
+                heading = "시험 오류" if t.status == "ERROR" else "시험 중지"
+                note = t.detail or "시험을 중단했어. 이전에 전송한 항목만 기록에 남아."
+                tint = RED if t.status == "ERROR" else ORANGE
+            elif usb:
+                heading, note = "USB 쓰기 완료", "무선 도달 여부는 미확인이야. 확인하려면 RP3 쪽 USB-UART 포트가 필요해."
+            elif demo:
+                heading, note = "모의 시험 완료", "프로그램 내부에서 만든 결과야. 실제 송수신기와 무선 성능은 시험하지 않았어."
+            else:
+                heading = f"RP3 도달 확인   {count} / {sent}" if count else "RP3 도달 미확인"
+                if count != sent:
+                    tint = ORANGE
+                note = ("PC에서 보낸 PING을 RP3 쪽 포트에서 읽었어. 관측 시간에는 USB와 PC 처리 시간도 포함돼."
+                        if count else "일치하는 PING이 없어. RP3의 TX 배선, 공통 GND, MAVLink 설정과 무선 링크를 확인해 줘.")
+        self.status.setText(("모의  ·  " if demo and (not t or t.running) else "") + heading)
+        self.status.setStyleSheet(f"font-size:16px;font-weight:bold;color:{tint}")
+        if t:
+            tag = "모의" if demo else t.tx_port.device + (" / " + t.rx_port.device if t.rx_port else "")
+            self.elapsed.setText(f"{tag}    ·    {t.elapsed:.1f} s")
+            self.message.setText(note)
+        else:
+            self.elapsed.setText("전송 전")
+        for i, cell in enumerate(self.cells):
+            color, fg = "#213041", MUT
+            if i < sent:
+                seen = rows[i].seen is not None
+                color = ((VIOLET if demo else MINT) if seen else
+                         ORANGE if not usb and t.status == "DONE" else BLUE)
+                fg = "#0a1721"
+            cell.setStyleSheet(f"background:{color};color:{fg};border-radius:6px;font-weight:bold")
+        stats = (("HEARTBEAT" if usb else "모의 PING" if demo else "PING 송신", f"{sent} / 10"),
+                 ("RP3 도달" if not demo else "모의 도달", "미측정" if usb else f"{count} / {sent}" if sent else "—"),
+                 ("평균 관측 시간", f"{avg:.1f} ms" if avg is not None and not demo else "—"),
+                 ("수신 바이트" if not demo else "모의 해석 오류",
+                  f"{t.errors}" if t and demo else f"{t.rx.received:,} B" if t and not usb else "—"))
+        for (name, val), (key, value) in zip(self.values, stats):
+            name.setText(key)
+            val.setText(value)
+        self._update_ready()
+
+    def export(self):
+        if not self.trial or self.trial.running or not self.trial.rows:
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path, _ = QFileDialog.getSaveFileName(self, "통신 시험 결과 저장",
+            str(Path.home() / f"IEA_ELRS_{self.trial.mode}_{stamp}.csv"), "CSV (*.csv)")
+        if path:
+            try:
+                self.trial.export(path)
+            except OSError:
+                QMessageBox.warning(self, "저장 실패", "다른 프로그램에서 파일이 열려 있는지 확인해 줘.")
+
+
 # ==== app.py ====
-"""IEA GCS desktop station. Use --fc for USB monitoring without SITL."""
+"""IEA GCS desktop station. Use --fc or --elrs for bench monitoring without SITL."""
 
 import ctypes
 import sys
@@ -2591,7 +3232,7 @@ def pad_input():
 class Panel(QWidget):
     def __init__(self, *, auto_sim_map=False):
         super().__init__()
-        self.setWindowTitle("IEA GCS 0.7.1")
+        self.setWindowTitle("IEA GCS 0.9.0")
         self.com_list = []
         self.selected_com = None
         self.baud = 115200
@@ -2675,13 +3316,15 @@ class Panel(QWidget):
 
     def update_title(self):
         s = self.s
-        if s.usb:
+        if s.is_elrs:
+            label = "ELRS  /  모의 수신 RFTEST" if s.usb.sample else "ELRS  /  송신기 진단"
+        elif s.usb:
             label = "모의 수신  /  TEST" if s.usb.sample else "실물 FC  /  USB 모니터"
         elif s.transport == "TCP":
             label = "ArduCopter SITL  /  키보드 비행 F5"
         else:
             label = "내장 가상 FC" if s.fc else "UDP 텔레메트리"
-        title = "IEA GCS 0.7.1  ·  " + label
+        title = "IEA GCS 0.9.0  ·  " + label
         if self.windowTitle() != title:
             self.setWindowTitle(title)
 
@@ -2746,7 +3389,8 @@ class Panel(QWidget):
 
     def may_clear_log(self):
         s = self.s
-        if not s.history or not s.rx_count or (not s.usb and len(s.history) <= 15):
+        has_data = s.rx_count or (s.is_elrs and (s.usb.received or s.usb.sent))
+        if not s.history or not has_data or (not s.usb and len(s.history) <= 15):
             return True
         return QMessageBox.question(
             self, "기록 초기화", "현재 세션의 그래프와 경로, CSV 기록이 지워져. 계속할까?",
@@ -2762,25 +3406,44 @@ class Panel(QWidget):
             self.com_list = []
             self.port_note = "포트 검색 실패 · 장치 관리자에서 COM 포트를 확인해 줘."
         if self.selected_com not in self.com_list:
-            self.selected_com = self.com_list[0] if len(self.com_list) == 1 else None
+            self.selected_com = self.com_list[0] if len(self.com_list) == 1 and not self.s.is_elrs else None
 
     def usb_action(self, action):
         s = self.s
         self.clear()
-        if action == "usb_select":
-            if not s.usb:
+        if action in ("usb_select", "usb_elrs"):
+            elrs = action == "usb_elrs"
+            if not s.usb or s.is_elrs != elrs:
                 if not self.may_clear_log():
                     return
-                s.select_usb()
+                s.select_usb(elrs=elrs)
+                self.selected_com = None
+                self.baud = s.usb.baud
                 self.zoom, self.pad, self.tab = 1, False, 3
                 self.refresh_ports()
                 if hasattr(self, "sim_window"):
                     self.sim_window.redraw()
         elif not s.usb:
             return
+        elif action == "usb_bench" and s.is_elrs:
+            if s.usb.active:
+                self.notify("포트나 모의 수신을 먼저 닫아 줘.")
+                return
+            dialog = Rp3Dialog(self)
+            try:
+                dialog.exec()
+            finally:
+                dialog.abort()
+                dialog.deleteLater()
+                self.refresh_ports()
         elif action == "usb_stop":
             s.disconnect_usb()
+            self.selected_com = None
             self.refresh_ports()
+        elif action == "usb_heartbeat" and s.is_elrs and s.usb.active and not s.usb.sample:
+            enabled = s.usb.toggle_heartbeat()
+            self.notify("GCS HEARTBEAT만 전송해. 무선 연결은 수신기에서 확인해 줘." if enabled
+                        else "GCS HEARTBEAT 전송을 멈췄어. USB 포트는 열려 있어.")
         elif action == "usb_request":
             if s.request_instruments():
                 self.notify("자세·위치·배터리·출력 채널 수신을 요청했어.")
@@ -2799,7 +3462,7 @@ class Panel(QWidget):
                     self.selected_com = choices[pick]
                     self.port_note = ""
                 menu.deleteLater()
-            elif action.startswith("usb_baud_"):
+            elif action.startswith("usb_baud_") and not s.is_elrs:
                 self.baud = int(action.rsplit("_", 1)[1])
             elif action in ("usb_start", "usb_sample"):
                 sample = action == "usb_sample"
@@ -2973,9 +3636,11 @@ class Panel(QWidget):
         }[link]
         if s.usb and s.usb.sample:
             c, txt = VIOLET, "모의 수신" if s.usb.active else "모의 종료"
+        elif s.is_elrs and s.usb.active:
+            txt = {"WAIT": "포트 열림", "LOST": "FC 끊김", "OK": "FC 수신"}.get(link, txt)
         d.box(985, 18, 192, 33, 16, fade(c, 17), fade(c, 53))
         d.circle(1004, 34, 4, c)
-        d.txt(1016, 33, s.transport, 14, c, True)
+        d.txt(1016, 33, s.transport, 12 if s.transport == "RFTEST" else 14, c, True)
         d.line(1069, 26, 1069, 42, fade(c, 100))
         d.txt(1122, 33, txt, 13, c, True, "c")
         self.zones.append(("tab3", Rect(985, 18, 192, 33)))
@@ -2986,6 +3651,7 @@ class Panel(QWidget):
                 170,
                 111,
                 "모의 수신  /  TEST" if s.usb and s.usb.sample
+                else "실물 FC  /  ELRS" if s.is_elrs
                 else "실물 FC  /  USB" if s.usb
                 else "QUAD X    /    10 IN    /    4S"
                 if s.fc
@@ -3030,6 +3696,8 @@ class Panel(QWidget):
         elif s.usb:
             u = s.usb
             text = ("모의 데이터  ·  실제 장치 미사용" if u.sample else
+                    f"{u.port.device}   ·   " + ("HEARTBEAT 1 Hz" if u.sending else "수신 전용")
+                    if s.is_elrs and u.active else "ELRS  ·  포트 닫힘" if s.is_elrs else
                     f"{u.port.device}   /   {u.baud} baud   ·   조종 잠금" if u.active else "실물 FC  ·  포트 닫힘")
             d.txt(1160, 108, text, 14, VIOLET if u.sample else BLUE, True, "r")
             if u.active:
@@ -3053,13 +3721,15 @@ class Panel(QWidget):
         d.txt(
             54,
             834,
-            "MAVLink   /   모의 수신" if s.usb and s.usb.sample else "MAVLink   /   USB 시리얼"
+            "MAVLink   /   모의 수신" if s.usb and s.usb.sample else "MAVLink   /   ELRS USB"
+            if s.is_elrs else "MAVLink   /   USB 시리얼"
             if s.usb else "MAVLink 2   /   내부 시뮬레이션" if s.fc else f"MAVLink   /   {s.transport} {s.port}",
             13,
             MUT,
             True,
         )
-        d.txt(321, 835, f"RX  {s.rx_count:,}   /   ERR  {s.bad_count:,}", 13, MUT, False, "l", True)
+        count = s.usb.frames if s.is_elrs else s.rx_count
+        d.txt(321, 835, f"RX  {count:,}   /   ERR  {s.bad_count:,}", 13, MUT, False, "l", True)
         note = "실제 기체로 명령을 보내지 않음" if s.fc else ("" if s.transport == "TCP" else "수신 전용")
         if s.usb:
             note = "비행 명령 차단   ·   F5 / WASD 비활성"
@@ -3561,14 +4231,15 @@ class Panel(QWidget):
             "일부 미확인": "응답이 없는 항목은 — 로 표시돼. SITL 버전에 따라 지원 항목이 달라.",
         }.get(label, "SITL이 연결되고 시동이 꺼져 있으면 기체 설정을 자동으로 읽어 와.")
         d.txt(705, 731, hint, 14, colour, True)
-        d.txt(705, 765, "IEA GCS   /   0.7.1     •     SITL ONLY", 13, DIM, True, "l", True)
+        d.txt(705, 765, "IEA GCS   /   0.9.0     •     SITL ONLY", 13, DIM, True, "l", True)
 
     def usb_settings(self):
         s, d = self.s, self.d
         u = s.usb
         active, sample = u.active, u.sample and u.active
-        self.title(703, 180, "실물 FC 연결", "sliders")
-        d.txt(1290, 180, "모의 수신 중" if sample else "USB   /   비행 명령 차단", 14,
+        self.title(703, 180, "ELRS 송신기 진단" if s.is_elrs else "실물 FC 연결", "sliders")
+        d.txt(1290, 180, "모의 수신 중" if sample else "460800   /   8N1   ·   비행 명령 차단"
+              if s.is_elrs else "USB   /   비행 명령 차단", 14,
               VIOLET if sample else BLUE, True, "r")
         d.line(701, 207, 1291, 207)
         d.txt(704, 232, "Windows COM 포트", 14, MUT, True)
@@ -3585,6 +4256,9 @@ class Panel(QWidget):
         self.button("usb_port", 703, 253, 435, 44, caption, active=active,
                     enabled=bool(self.com_list) and not active)
         self.button("usb_scan", 1149, 253, 142, 44, "다시 검색", enabled=not active, icon="reset")
+        if s.is_elrs:
+            self.elrs_settings()
+            return
         d.txt(704, 327, "통신 속도  /  baud", 14, MUT, True)
         for i, baud in enumerate(BAUD_RATES):
             self.button(f"usb_baud_{baud}", 703 + i * 119, 348, 111, 37, str(baud),
@@ -3632,13 +4306,76 @@ class Panel(QWidget):
         d.line(702, 648, 1292, 648)
         d.txt(704, 682, "프로펠러를 분리하고 시동이 꺼진 상태에서 점검해 줘.", 14, ORANGE, True)
         d.txt(704, 718, "기본은 수신 전용이야. 계기 데이터 요청을 누르면 전송 주기를 지정해.", 14, MUT)
-        d.txt(704, 757, "IEA GCS   /   0.7.1     •     USB MONITOR", 13, DIM, True, "l", True)
+        d.txt(704, 757, "IEA GCS   /   0.9.0     •     USB MONITOR", 13, DIM, True, "l", True)
+
+    def elrs_settings(self):
+        d, s = self.d, self.s
+        u = s.usb
+        sample = u.active and u.sample
+        if u.active:
+            self.button("usb_stop", 703, 314, 282, 43, "모의 수신 종료" if sample else "포트 닫기", alert=True)
+            self.button("usb_heartbeat", 996, 314, 295, 43,
+                        "송신 비활성" if sample else "HEARTBEAT 중지" if u.sending else "HEARTBEAT 시작",
+                        primary=not u.sending and not sample, alert=u.sending, enabled=not sample)
+        else:
+            ready = self.selected_com is not None
+            self.button("usb_start", 703, 314, 282, 43, "포트 열기   ·   수신만", enabled=ready, primary=ready)
+            self.button("usb_sample", 996, 314, 295, 43, "장치 없이 모의 수신")
+
+        if self.port_note or u.error:
+            hint, color = self.port_note or u.error, RED
+        elif sample:
+            hint, color = "모의 무전기 데이터야. 실제 포트를 열거나 신호를 보내지 않아.", VIOLET
+        elif not u.active:
+            hint = ("송신기 USB를 연결하고 새로 나타난 COM 포트를 직접 선택해 줘." if self.com_list
+                    else "COM 포트가 없어. 데이터 케이블과 CP210x 드라이버 설치를 확인해 줘.")
+            color = MUT
+        elif u.sending:
+            hint, color = "GCS가 송신기에 초당 한 번 신호를 보내고 있어. RP3의 LED를 확인해 줘.", BLUE
+        else:
+            hint, color = "포트가 열렸어. 수신기를 꺼 둬도 여기까지 확인할 수 있어.", BLUE
+        d.txt(704, 385, hint, 14, color, True)
+        d.line(703, 412, 1291, 412)
+
+        usb = ("모의 수신" if sample else u.port.device + " 열림" if u.active else "닫힘")
+        radio = ("모의 데이터" if sample else "FC 데이터 수신" if s.link == "OK" else "미확인")
+        fc = {"OK": "수신 중", "LOST": "수신 끊김", "WAIT": "수신 대기"}.get(s.link, "—") if u.active else "—"
+        for i, (label, value, tint) in enumerate((
+                ("송신기 USB", usb, VIOLET if sample else MINT if u.active else MUT),
+                ("무선 구간", radio, VIOLET if sample else BLUE if s.link == "OK" else MUT),
+                ("FC HEARTBEAT", fc, MINT if s.link == "OK" else ORANGE if u.active else MUT))):
+            x = 703 + i * 199
+            d.box(x, 432, 189, 80, 10, fade(tint, 13), fade(tint, 47))
+            d.txt(x + 15, 455, label, 13, MUT, True)
+            d.circle(x + 19, 487, 4, tint)
+            d.txt(x + 33, 486, value, 16, tint, True)
+
+        rssi, remote, free = u.values(s.t)
+        readings = (
+            ("GCS 송신 횟수", f"{u.sent:,}"), ("USB 수신량", f"{u.received:,} B"),
+            ("수신 프레임", f"{u.frames:,}"), ("최근 수신", fmt(s.t-u.last_frame, 1, " s") if u.last_frame is not None else "—"),
+            ("RSSI 원시값", fmt(rssi, 0)), ("원격 RSSI 원시값", fmt(remote, 0)),
+            ("송신 버퍼 여유", fmt(free, 0, " %")), ("조종 명령", "차단"),
+        )
+        for i, (label, value) in enumerate(readings):
+            x, y = 705 + (i % 4) * 150, 544 + (i // 4) * 71
+            d.txt(x, y, label, 13, MUT)
+            d.txt(x, y + 28, value, 16, FG, True, "l", i != 7)
+        d.line(703, 670, 1291, 670)
+        d.txt(704, 697, "송신 전에 안테나와 단독 MAVLink 설정을 확인해 줘.", 14, ORANGE, True)
+        d.txt(704, 729, "USB 송신 횟수만으로는 무선 연결을 알 수 없어. FC가 없으면 수신 대기가 정상이야.", 13, MUT)
+        d.txt(704, 763, "IEA GCS   /   0.9.0     •     ELRS", 13, DIM, True, "l", True)
+        if u.active:
+            self.button("tab0", 1100, 745, 190, 36, "비행 화면 보기   ·   1", enabled=s.link == "OK")
+        else:
+            self.button("usb_bench", 1042, 745, 248, 36, "통신 시험   ·   송신기 / RP3", primary=True)
 
     def settings(self):
         d, s = self.d, self.s
         d.box(24, 146, 636, 652, 14, CARD, EDGE)
         self.title(46, 180, "데이터 소스", "signal")
-        self.button("usb_select", 48, 210, 588, 52, "실물 FC 연결   ·   USB / COM 포트", active=bool(s.usb))
+        self.button("usb_select", 48, 210, 288, 52, "실물 FC 연결   ·   USB", active=s.usb and not s.is_elrs)
+        self.button("usb_elrs", 348, 210, 288, 52, "ELRS 송신기   ·   USB", active=s.is_elrs)
         for i, (host, port, name) in enumerate(SOURCES):
             sub = (
                 "DEMO   /   내장 가상 기체"
@@ -3665,13 +4402,13 @@ class Panel(QWidget):
             d.txt(xx + 41, yy + 21, name, 14, c, True)
             d.txt(xx + 41, yy + 46, sub, 13, MUT)
             self.zones.append((a, Rect(xx, yy, 288, 67)))
-        d.txt(49, 535, "수신 진단", 17, FG, True)
+        d.txt(49, 535, "FC 수신 진단" if s.is_elrs else "수신 진단", 17, FG, True)
         for i, (k, v) in enumerate(
             [
                 ("System ID / Component ID", f"{s.source[0]} / {s.source[1]}" if s.source else "—"),
                 ("마지막 HEARTBEAT", fmt(s.t - s.beat, 2, " s") if s.beat is not None else "—"),
-                ("수신 메시지", str(s.rx_count)),
-                ("디코딩 오류", str(s.bad_count)),
+                ("FC 수신 메시지" if s.is_elrs else "수신 메시지", str(s.rx_count)),
+                ("전체 디코딩 오류" if s.is_elrs else "디코딩 오류", str(s.bad_count)),
             ]
         ):
             yy = 576 + 41 * i
@@ -3747,7 +4484,7 @@ class Panel(QWidget):
         ]
         for i, line in enumerate(lines):
             d.txt(704, 578 + i * 38, line, 14, MUT)
-        d.txt(704, 758, "IEA GCS   /   0.7.1     •     SIMULATION ONLY", 13, DIM, True, "l", True)
+        d.txt(704, 758, "IEA GCS   /   0.9.0     •     SIMULATION ONLY", 13, DIM, True, "l", True)
 
 
 def main():
@@ -3755,6 +4492,13 @@ def main():
     app.setApplicationName("IEA GCS")
     app.setApplicationDisplayName("IEA GCS")
     fonts()
+    if "--rp3" in sys.argv and "--check" not in sys.argv:
+        dialog = Rp3Dialog()
+        dialog.show()
+        try:
+            return app.exec()
+        finally:
+            dialog.abort()
     panel = Panel(auto_sim_map="--check" not in sys.argv)
     if "--check" in sys.argv:
         install_flight(panel)
@@ -3778,9 +4522,25 @@ def main():
                 or panel.s.map_position() is None or panel.s.flight_control.valid()
                 or panel.s.outbox or panel.grab().isNull() or panel.gps.tiles.manager is not None):
             return 5
+        panel.s.select_usb(elrs=True)
+        panel.s.connect_usb(sample=True)
+        panel.advance(.1)
+        panel.tab = 3
+        if (panel.s.transport != "RFTEST" or panel.s.link != "WAIT" or panel.s.usb.frames != 1
+                or panel.s.usb.sending or panel.s.source or panel.s.outbox or panel.grab().isNull()):
+            return 6
+        dialog = Rp3Dialog(demo=True)
+        dialog.begin()
+        dialog._tick()
+        if (dialog.trial.mode != "DEMO" or len(dialog.trial.rows) != 1
+                or dialog.trial.tx.active or dialog.trial.rx.active or dialog.grab().isNull()):
+            return 7
+        dialog.close()
         panel.close()
         return 0
-    if "--fc" in sys.argv:
+    if "--elrs" in sys.argv:
+        panel.action("usb_elrs")
+    elif "--fc" in sys.argv:
         panel.action("usb_select")
     elif "--demo" not in sys.argv:
         panel.s.change_mode(5762)
